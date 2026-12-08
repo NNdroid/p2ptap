@@ -106,3 +106,28 @@ func TestInvalidateBoundedAgainstStuckOwner(t *testing.T) {
 		t.Fatal("Invalidate never returned against a stuck owner — Stop() would hang forever")
 	}
 }
+
+
+// TestLSAPoolDropConnStreamsNilRemoteMultiaddr verifies nil-safe handling of
+// logical streams whose Conn implementation has no physical multiaddr.
+func TestLSAPoolDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
+	pool := newTestStreamPool()
+	target := peer.ID("boot-relay-peer")
+	pipeA, _ := net.Pipe()
+	defer pipeA.Close()
+	st := &netStream{conn: pipeA, id: "logical", protoID: protocol.ID("/p2ptap/test/1.0.0")}
+	pool.mu.Lock()
+	pool.streams[target] = st
+	pool.writeMu[target] = &sync.Mutex{}
+	pool.mu.Unlock()
+
+	if pool.DropConnStreams(target, &netConn{}) {
+		t.Fatal("logical stream with nil multiaddr must not be dropped")
+	}
+	pool.mu.Lock()
+	got := pool.streams[target]
+	pool.mu.Unlock()
+	if got != st {
+		t.Fatal("logical stream was removed")
+	}
+}
