@@ -984,10 +984,9 @@ func setOverlayCIDRs(tapIPv4, tapIPv6 string) {
 			cidrs = append(cidrs, cidr)
 		}
 	}
-	if len(cidrs) == 0 {
-		// Fallback: don't filter any overlay addresses.
-		return
-	}
+	// Always publish the new snapshot, including an empty one. Leaving the
+	// previous value in place when a node has no configured TAP prefix causes
+	// a later Node instance to inherit another instance's overlay exclusions.
 	overlayCIDRs.Store(&cidrs)
 }
 

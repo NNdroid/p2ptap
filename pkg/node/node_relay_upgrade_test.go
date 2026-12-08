@@ -331,3 +331,18 @@ func assertCandidates(t *testing.T, n *Node, flapWindow time.Duration, now time.
 		}
 	}
 }
+
+// TestRelayOnlyPeerIDsIncludesPeersInDirectDialBackoff verifies that ICE
+// signaling can continue for relay-only peers even while ordinary direct dials
+// are suppressed by their independent retry backoff.
+func TestRelayOnlyPeerIDsIncludesPeersInDirectDialBackoff(t *testing.T) {
+	pid := peer.ID("relay-only-backoff")
+	n := &Node{
+		relayOnlyPeers:  map[peer.ID]bool{pid: true},
+		relayUpgradeNext: map[peer.ID]time.Time{pid: time.Now().Add(time.Hour)},
+	}
+	got := n.relayOnlyPeerIDs()
+	if len(got) != 1 || got[0] != pid {
+		t.Fatalf("relayOnlyPeerIDs() = %v, want [%s] despite direct-dial backoff", got, pid)
+	}
+}
