@@ -26,15 +26,17 @@ type nodeTURNState struct {
 	mu         sync.RWMutex
 	clients    map[string]*turn.Client
 	clientConns map[string]net.PacketConn
-	relayConns map[string]net.PacketConn
-	relayAddrs atomic.Pointer[[]multiaddr.Multiaddr]
+	relayConns  map[string]net.PacketConn
+	relayOwners map[string]string
+	relayAddrs  atomic.Pointer[[]multiaddr.Multiaddr]
 }
 
 func newNodeTURNState() *nodeTURNState {
 	return &nodeTURNState{
 		clients: make(map[string]*turn.Client),
 		clientConns: make(map[string]net.PacketConn),
-		relayConns: make(map[string]net.PacketConn),
+		relayConns:  make(map[string]net.PacketConn),
+		relayOwners: make(map[string]string),
 	}
 }
 
@@ -102,7 +104,7 @@ func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
 	for _, conn := range conns { _ = conn.Close() }
 }
 
-func (s *nodeTURNState) addRelayConn(key string, conn net.PacketConn) {
+func (s *nodeTURNState) addRelayConn(key, serverURL string, conn net.PacketConn) {
 	if s == nil {
 		if conn != nil { _ = conn.Close() }
 		return
@@ -110,6 +112,7 @@ func (s *nodeTURNState) addRelayConn(key string, conn net.PacketConn) {
 	s.mu.Lock()
 	old := s.relayConns[key]
 	s.relayConns[key] = conn
+	s.relayOwners[key] = serverURL
 	s.mu.Unlock()
 	if old != nil && old != conn { _ = old.Close() }
 }
@@ -130,10 +133,26 @@ func (s *nodeTURNState) removeRelayConnsNotIn(keep map[string]bool) {
 		if !keep[key] {
 			conns = append(conns, conn)
 			delete(s.relayConns, key)
+			delete(s.relayOwners, key)
 		}
 	}
 	s.mu.Unlock()
 	for _, conn := range conns { _ = conn.Close() }
+}
+
+func (s *nodeTURNState) relayConnKeysForServers(servers map[string]bool) map[string]bool {
+	keep := make(map[string]bool)
+	if s == nil {
+		return keep
+	}
+	s.mu.RLock()
+	for key, serverURL := range s.relayOwners {
+		if servers[serverURL] {
+			keep[key] = true
+		}
+	}
+	s.mu.RUnlock()
+	return keep
 }
 
 func (s *nodeTURNState) closeAll() {
@@ -147,6 +166,7 @@ func (s *nodeTURNState) closeAll() {
 	s.clients = make(map[string]*turn.Client)
 	s.clientConns = make(map[string]net.PacketConn)
 	s.relayConns = make(map[string]net.PacketConn)
+	s.relayOwners = make(map[string]string)
 	s.relayAddrs.Store(nil)
 	s.mu.Unlock()
 	for _, client := range clients { client.Close() }
@@ -521,7 +541,10 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 	var mu sync.Mutex
 	var discovered []multiaddr.Multiaddr
 	var successes, failures int
-	successServers := make(map[string]bool)
+	configuredServers := make(map[string]bool, len(usable))
+	for _, server := range usable {
+		configuredServers[server] = true
+	}
 
 	for _, server := range usable {
 		select {
@@ -558,7 +581,6 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 			mu.Lock()
 			successes++
 			discovered = append(discovered, relayAddrs...)
-			successServers[server] = true
 			mu.Unlock()
 		}(server)
 	}
@@ -594,13 +616,19 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 			}
 		}
 
-		keepConnKeys := make(map[string]bool, len(discovered))
+		keepConnKeys := n.turnState.relayConnKeysForServers(configuredServers)
+		for key := range keepConnKeys {
+			// Existing relay allocations for configured servers are retained
+			// when this cycle's reallocation failed; they remain a useful
+			// fallback until a replacement allocation succeeds.
+			_ = key
+		}
 		for _, ma := range discovered {
 			if addr, err := manet.ToNetAddr(ma); err == nil {
 				keepConnKeys[addr.String()] = true
 			}
 		}
-		n.turnState.removeClientsNotIn(successServers)
+		n.turnState.removeClientsNotIn(configuredServers)
 		n.turnState.removeRelayConnsNotIn(keepConnKeys)
 
 		log.Info("TURN relay addresses UPDATED: %v", discovered)
@@ -787,7 +815,7 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 
 	// Store connection for OverrideListenUDP using "ip:port" key format
 	// matching laddr.String() in the OverrideListenUDP callback
-	n.turnState.addRelayConn(relayAddrStr, relay)
+	n.turnState.addRelayConn(relayAddrStr, serverURL, relay)
 
 	// Store client and its control conn for permission refresh (keyed by server URL)
 	n.turnState.addClient(serverURL, client, conn)
