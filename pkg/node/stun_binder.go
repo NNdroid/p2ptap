@@ -158,6 +158,140 @@ func classifySingleServerNAT(local, mapped *net.UDPAddr) int32 {
 	}
 	return natUnknown
 }
+
+// querySTUNOnSocket sends a Binding Request to one destination using an
+// unconnected UDP socket. Reusing the same socket for multiple destinations is
+// essential: otherwise source-port differences between temporary sockets can
+// be mistaken for destination-dependent NAT mapping.
+func querySTUNOnSocket(ctx context.Context, conn *net.UDPConn, server *net.UDPAddr) (net.UDPAddr, error) {
+	msg := stun.New()
+	msg.Type = stun.BindingRequest
+	if err := msg.NewTransactionID(); err != nil {
+		return net.UDPAddr{}, fmt.Errorf("generate transaction ID: %w", err)
+	}
+	msg.Encode()
+
+	if err := conn.SetDeadline(stunDeadline(ctx)); err != nil {
+		return net.UDPAddr{}, err
+	}
+	if _, err := conn.WriteToUDP(msg.Raw, server); err != nil {
+		return net.UDPAddr{}, fmt.Errorf("send STUN request to %s: %w", server, err)
+	}
+
+	buf := make([]byte, 512)
+	for {
+		n, from, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return net.UDPAddr{}, fmt.Errorf("read STUN response from %s: %w", server, err)
+		}
+		if from == nil || !from.IP.Equal(server.IP) || from.Port != server.Port {
+			continue
+		}
+		resp := &stun.Message{Raw: buf[:n]}
+		if err := resp.Decode(); err != nil {
+			return net.UDPAddr{}, fmt.Errorf("decode STUN response from %s: %w", server, err)
+		}
+		if !bytes.Equal(resp.TransactionID[:], msg.TransactionID[:]) {
+			continue
+		}
+		if resp.Type != stun.BindingSuccess {
+			return net.UDPAddr{}, fmt.Errorf("unexpected STUN response type %s from %s", resp.Type, server)
+		}
+		var mapped stun.XORMappedAddress
+		if err := mapped.GetFrom(resp); err != nil {
+			return net.UDPAddr{}, fmt.Errorf("missing XOR-MAPPED-ADDRESS from %s: %w", server, err)
+		}
+		return net.UDPAddr{IP: mapped.IP, Port: mapped.Port}, nil
+	}
+}
+
+// detectNATMappingBehavior probes at least two distinct STUN server IPs from
+// one UDP socket. It deliberately does not infer NAT behavior from the
+// independent temporary sockets used by the address-discovery fan-out.
+func detectNATMappingBehavior(ctx context.Context, candidates []*net.UDPAddr) (int32, bool, error) {
+	groups := make(map[string][]*net.UDPAddr)
+	for _, addr := range candidates {
+		if addr == nil || addr.IP == nil {
+			continue
+		}
+		family := "udp6"
+		if addr.IP.To4() != nil {
+			family = "udp4"
+		}
+		key := family + "/" + addr.IP.String()
+		if len(groups[key]) == 0 {
+			groups[family] = append(groups[family], addr)
+		}
+	}
+	var servers []*net.UDPAddr
+	network := ""
+	for _, family := range []string{"udp4", "udp6"} {
+		if len(groups[family]) >= 2 {
+			network = family
+			servers = groups[family]
+			break
+		}
+	}
+	if len(servers) < 2 {
+		return natUnknown, false, fmt.Errorf("need at least two distinct STUN server IPs in one address family")
+	}
+
+	// Ask the kernel which local address routes to the first STUN server, then
+	// bind one unconnected socket to that address. All subsequent destinations
+	// use this exact local IP:port tuple.
+	routeConn, err := controlPlaneDialer().DialContext(ctx, "udp", servers[0].String())
+	if err != nil {
+		return natUnknown, false, fmt.Errorf("select local route for STUN mapping probe: %w", err)
+	}
+	localRoute, ok := routeConn.LocalAddr().(*net.UDPAddr)
+	_ = routeConn.Close()
+	if !ok || localRoute == nil || localRoute.IP == nil {
+		return natUnknown, false, fmt.Errorf("STUN route probe returned an invalid local UDP address")
+	}
+	listenLocal := (&net.UDPAddr{IP: localRoute.IP, Zone: localRoute.Zone}).String()
+	lc := net.ListenConfig{Control: controlPlaneSocketControl}
+	pc, err := lc.ListenPacket(ctx, network, listenLocal)
+	if err != nil {
+		return natUnknown, false, fmt.Errorf("open shared STUN mapping socket on %s: %w", listenLocal, err)
+	}
+	conn, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return natUnknown, false, fmt.Errorf("shared STUN mapping socket has unexpected type %T", pc)
+	}
+	defer conn.Close()
+	local, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || local == nil {
+		return natUnknown, false, fmt.Errorf("shared STUN socket returned invalid local address")
+	}
+
+	var firstMapping *net.UDPAddr
+	successes := 0
+	for _, server := range servers {
+		if ctx.Err() != nil {
+			return natUnknown, false, ctx.Err()
+		}
+		mapped, queryErr := querySTUNOnSocket(ctx, conn, server)
+		if queryErr != nil {
+			continue
+		}
+		if firstMapping == nil {
+			copyMapped := mapped
+			firstMapping = &copyMapped
+			successes = 1
+			continue
+		}
+		if !firstMapping.IP.Equal(mapped.IP) || firstMapping.Port != mapped.Port {
+			return natSymmetric, false, nil
+		}
+		successes++
+		if successes >= 2 {
+			natType, portPreserving := classifyNATMappings(local, firstMapping, &mapped)
+			return natType, portPreserving, nil
+		}
+	}
+	return natUnknown, false, fmt.Errorf("fewer than two STUN servers answered the shared-socket mapping probe")
+}
 func (s *nodeSTUNState) setUDPAddrs(addrs []multiaddr.Multiaddr) {
 	if s == nil || len(addrs) == 0 {
 		if s != nil { s.udpAddrs.Store(nil) }
