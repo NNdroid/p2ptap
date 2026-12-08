@@ -1622,9 +1622,13 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 			boundMu.Unlock()
 
 			filtered := filterAdvertisedAddrs(addrs, cfg.TapIP, cfg.TapIPv6, cfg.WebUI.ListenIP, cfg.WebUI.ListenIPv6)
-			// rebind each STUN-observed public IP onto our own listener ports —
-			// the port STUN reports belongs to a closed probe socket.
-			stunAddrs := reflexiveUDPAddrs(getSTUNReflexiveAddrs(), addrs)
+			// Rebind a STUN-observed public IP onto our own listener ports only
+			// when the probe established a port-preserving mapping. The STUN
+			// socket is temporary; its mapped port is not a live QUIC listener.
+			var stunAddrs []multiaddr.Multiaddr
+			if canAdvertiseReflexiveUDP(getNATType()) {
+				stunAddrs = reflexiveUDPAddrs(getSTUNReflexiveAddrs(), addrs)
+			}
 			if len(stunAddrs) > 0 {
 				log.Debug("AddrFactory: injecting %d STUN server-reflexive addr(s): %v", len(stunAddrs), stunAddrs)
 				filtered = append(filtered, stunAddrs...)
