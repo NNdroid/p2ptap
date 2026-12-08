@@ -269,20 +269,24 @@ func TestNodeTURNStateHasAllocationRequiresClientAndRelay(t *testing.T) {
 	server := "turn:relay.example:3478"
 	key := "198.51.100.10:50000"
 	relay := &turnStateTestPacketConn{}
+	control := &turnStateTestPacketConn{}
 	state.addRelayConn(key, server, relay)
 	if state.hasAllocation(server) {
 		t.Fatal("relay PacketConn without a TURN client was considered a live allocation")
 	}
 	state.mu.Lock()
 	state.clients[server] = &turn.Client{}
+	state.clientConns[server] = control
 	state.mu.Unlock()
 	if !state.hasAllocation(server) {
 		t.Fatal("TURN client plus relay PacketConn was not recognized as a live allocation")
 	}
 	state.mu.Lock()
 	delete(state.clients, server)
+	delete(state.clientConns, server)
 	state.mu.Unlock()
 	_ = relay.Close()
+	_ = control.Close()
 }
 
 
