@@ -2260,3 +2260,78 @@ func (n *Node) ensureRelayAuth(pi peer.AddrInfo) {
 	// still opened so cross-boot bridging works.
 	n.maybeSpawnBootRelayUplink(pi.ID)
 }
+
+// retryDHTBootstrapUntilSuccess retries bootstrap after the initial discovery
+// attempt. It is also used when no configured discovery peers exist, in which
+// case the DHT's built-in bootstrap peer set is the only available source.
+func (n *Node) retryDHTBootstrapUntilSuccess() {
+	backoff := 5 * time.Second
+	for {
+		ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
+		err := retryBootstrap(ctx, n.DHT)
+		cancel()
+		if err == nil {
+			log.Info("DHT bootstrapped successfully")
+			return
+		}
+		log.Warn("DHT bootstrap failed: %v; retrying in %s", err, backoff)
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > time.Minute {
+			backoff = time.Minute
+		}
+	}
+}
+
+// bootstrapDHTAfterConfiguredPeer waits for a configured bootstrap/static peer
+// to become connected before starting DHT bootstrap. If no valid configured
+// peers exist, it asynchronously starts the DHT's built-in bootstrap process.
+func (n *Node) bootstrapDHTAfterConfiguredPeer() {
+	defer n.wg.Done()
+	if n == nil || n.DHT == nil || n.Host == nil {
+		return
+	}
+
+	cfg := n.config()
+	peerAddrs := make([]string, 0, len(cfg.BootstrapPeers)+len(cfg.StaticPeers))
+	peerAddrs = append(peerAddrs, cfg.BootstrapPeers...)
+	peerAddrs = append(peerAddrs, cfg.StaticPeers...)
+	peerIDs := make([]peer.ID, 0, len(peerAddrs))
+	seen := make(map[peer.ID]bool, len(peerAddrs))
+	for _, raw := range peerAddrs {
+		ma, err := multiaddr.NewMultiaddr(raw)
+		if err != nil {
+			continue
+		}
+		info, err := peer.AddrInfoFromP2pAddr(ma)
+		if err != nil || seen[info.ID] {
+			continue
+		}
+		seen[info.ID] = true
+		peerIDs = append(peerIDs, info.ID)
+	}
+	if len(peerIDs) == 0 {
+		n.retryDHTBootstrapUntilSuccess()
+		return
+	}
+
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for _, id := range peerIDs {
+			if n.Host.Network().Connectedness(id) != network.NotConnected {
+				n.retryDHTBootstrapUntilSuccess()
+				return
+			}
+		}
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}

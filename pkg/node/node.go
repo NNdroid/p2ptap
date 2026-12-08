@@ -75,9 +75,14 @@ type PeerMeta struct {
 }
 
 type Node struct {
-	Host   host.Host
-	DHT    *dht.IpfsDHT
-	Config *config.Config
+	Host      host.Host
+	DHT       *dht.IpfsDHT
+	Config    *config.Config
+	stunState *nodeSTUNState
+	// turnState is allocated before libp2p.New so the QUIC socket hook and
+	// AddrsFactory capture the same per-Node TURN resources.
+	turnState      *nodeTURNState
+	turnBinderDone chan struct{}
 	// configPtr is the atomically-swappable configuration snapshot that the
 	// data plane reads through n.config(). Hot-reload publishes a fresh
 	// *config.Config here; the exported Config field stays on the immutable
@@ -244,6 +249,9 @@ type Node struct {
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	wg                   sync.WaitGroup
+	// dhtBootstrapOnce defers DHT bootstrap until a configured discovery peer
+	// is connected, avoiding retries against an empty routing table.
+	dhtBootstrapOnce sync.Once
 	// Peek-map listener state belongs to a Node instance. Package-level sync.Map
 	// values made separate Nodes in the same process share streams and
 	// in-flight-open markers keyed only by peer.ID.
@@ -1582,6 +1590,8 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// is why the WebRTC ICE server list can be hot-reloaded.
 	cfgSnapshot := new(atomic.Pointer[config.Config])
 	cfgSnapshot.Store(cfg)
+	turnState := newNodeTURNState()
+	stunState := newNodeSTUNState()
 	// Seed the advertised-subnet cache alongside the config snapshot it is
 	// derived from, so the first data-plane frame takes the cached path.
 	advertisedNetsSlot := new(atomic.Pointer[advertisedNetsCache])
@@ -1635,17 +1645,20 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 			filtered := filterAdvertisedAddrs(addrs, cfg.TapIP, cfg.TapIPv6, cfg.WebUI.ListenIP, cfg.WebUI.ListenIPv6)
 			// rebind each STUN-observed public IP onto our own listener ports —
 			// the port STUN reports belongs to a closed probe socket.
-			stunAddrs := reflexiveUDPAddrs(getSTUNReflexiveAddrs(), addrs)
+			var stunAddrs []multiaddr.Multiaddr
+			if stunState.canAdvertiseReflexiveUDP() {
+				stunAddrs = reflexiveUDPAddrs(stunState.getUDPAddrs(), addrs)
+			}
 			if len(stunAddrs) > 0 {
 				log.Debug("AddrFactory: injecting %d STUN server-reflexive addr(s): %v", len(stunAddrs), stunAddrs)
 				filtered = append(filtered, stunAddrs...)
 			}
-			tcpStunAddrs := getTCPStunReflexiveAddrs()
+			tcpStunAddrs := stunState.getTCPAddrs()
 			if len(tcpStunAddrs) > 0 {
 				log.Debug("AddrFactory: injecting %d TCP STUN server-reflexive addr(s): %v", len(tcpStunAddrs), tcpStunAddrs)
 				filtered = append(filtered, tcpStunAddrs...)
 			}
-			turnAddrs := getTURNRelayAddrs()
+			turnAddrs := turnState.getRelayAddrs()
 			if len(turnAddrs) > 0 {
 				log.Debug("AddrFactory: injecting %d TURN relay addr(s): %v", len(turnAddrs), turnAddrs)
 				filtered = append(filtered, turnAddrs...)
@@ -1896,7 +1909,13 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// tunnel. Always wiring the protected manager keeps every QUIC and
 	// WebTransport socket — listening or dialing, enabled or not — on the
 	// physical interface.
-	opts = append(opts, QUICReuseOption(protectedListenUDPForQUIC))
+	opts = append(opts, QUICReuseOption(func(network string, laddr *net.UDPAddr) (net.PacketConn, error) {
+		if conn, ok := turnState.getRelayConn(laddr.String()); ok {
+			log.Debug("QUIC ConnManager: using node TURN relay connection for %s", laddr.String())
+			return conn, nil
+		}
+		return ProtectedListenUDP(network, laddr)
+	}))
 
 	opts = append(opts, libp2p.Transport(
 		func(key crypto.PrivKey, cm *quicreuse.ConnManager, psk pnet.PSK, gater libp2pconnmgr.ConnectionGater, rcmgr network.ResourceManager, transportOpts ...quict.Option) (tpt.Transport, error) {
@@ -2066,23 +2085,27 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		)
 	}
 
-	// Initialize Kademlia DHT for Peer discovery
-	kdht, err := dht.New(h)
+	// Initialize Kademlia DHT with configured bootstrap peers, but defer
+	// Bootstrap() until Start has connected at least one discovery peer.
+	bootstrapInfos := make([]peer.AddrInfo, 0, len(cfg.BootstrapPeers))
+	for _, raw := range cfg.BootstrapPeers {
+		ma, parseErr := multiaddr.NewMultiaddr(raw)
+		if parseErr != nil {
+			continue
+		}
+		info, parseErr := peer.AddrInfoFromP2pAddr(ma)
+		if parseErr == nil {
+			bootstrapInfos = append(bootstrapInfos, *info)
+		}
+	}
+	var kdht *dht.IpfsDHT
+	if len(bootstrapInfos) > 0 {
+		kdht, err = dht.New(h, dht.BootstrapPeers(bootstrapInfos...))
+	} else {
+		kdht, err = dht.New(h)
+	}
 	if err != nil {
 		log.Warn("DHT init error: %v", err)
-	} else {
-		// Retry bootstrap with exponential backoff: the first attempt often fails
-		// because bootstrap peers haven't been connected yet (DialRanker needs time).
-		// libp2p's Bootstrap() returns an error if it can't reach any bootstrap peer,
-		// but subsequent attempts succeed once connections are established.
-		bootstrapCtx, bootstrapCancel := context.WithTimeout(ctx, 30*time.Second)
-		defer bootstrapCancel()
-		bootstrapErr := retryBootstrap(bootstrapCtx, kdht)
-		if bootstrapErr != nil {
-			log.Warn("DHT bootstrap failed after retries: %v (discovery will still work via mDNS/static peers)", bootstrapErr)
-		} else {
-			log.Info("DHT bootstrapped successfully")
-		}
 	}
 
 	// Initialize mDNS LAN Auto-Discovery if enabled
@@ -2154,6 +2177,8 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 
 	node := &Node{
 		Host:                 h,
+		stunState:            stunState,
+		turnState:            turnState,
 		DHT:                  kdht,
 		Config:               cfg,
 		configPtr:            cfgSnapshot,
@@ -3310,6 +3335,14 @@ func (n *Node) Start() {
 			n.Host.Peerstore().AddAddrs(info.ID, info.Addrs, peerstore.PermanentAddrTTL)
 			go n.connectWithRetry(*info, "static", 5*time.Second, 10)
 		}
+	}
+
+	// Bootstrap the DHT only after one configured discovery peer is live.
+	if n.DHT != nil {
+		n.dhtBootstrapOnce.Do(func() {
+			n.wg.Add(1)
+			go n.bootstrapDHTAfterConfiguredPeer()
+		})
 	}
 
 	// Start TAP Read Pipeline Goroutine
@@ -4674,6 +4707,16 @@ func (n *Node) Close() error {
 	}
 
 	n.stopRoamWatcher()
+
+	// The TURN binder owns relay sockets registered with libp2p. Let it send
+	// allocation deallocations and unregister listeners before Host.Close.
+	if done := n.turnBinderDone; done != nil {
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			log.Warn("TURN binder did not finish resource cleanup within 15s; continuing shutdown")
+		}
+	}
 
 	// Each teardown step is bounded so a blocking Close (notably libp2p's
 	// Host.Close, which can hang on Windows while QUIC connections are still
