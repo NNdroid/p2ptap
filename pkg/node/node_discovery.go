@@ -158,6 +158,20 @@ func (n *Node) isRelayOnlyPeer(pID peer.ID) bool {
 // their post-upgrade flap window. Without these gates a peer that can never be
 // reached directly is dialed on every tick — one 15s dial plus an 8s DHT lookup
 // each time, forever.
+// relayOnlyPeerIDs returns a snapshot of every peer currently marked
+// relay-only, including peers whose ordinary direct-dial retry is in backoff.
+// WebRTC signaling has an independent backoff and must continue to be retried
+// even when the direct multiaddr dialer is cooling down.
+func (n *Node) relayOnlyPeerIDs() []peer.ID {
+	n.relayOnlyMu.RLock()
+	defer n.relayOnlyMu.RUnlock()
+	out := make([]peer.ID, 0, len(n.relayOnlyPeers))
+	for pid := range n.relayOnlyPeers {
+		out = append(out, pid)
+	}
+	return out
+}
+
 func (n *Node) relayUpgradeCandidates(now time.Time, flapWindow time.Duration) []peer.ID {
 	n.relayOnlyMu.RLock()
 	defer n.relayOnlyMu.RUnlock()
