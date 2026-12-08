@@ -1,6 +1,7 @@
 package node
 
 import (
+	"net"
 	"testing"
 )
 
@@ -91,5 +92,35 @@ func TestHasTURNCredentials(t *testing.T) {
 		if got := hasTURNCredentials(input); got != want {
 			t.Errorf("hasTURNCredentials(%q) = %v, want %v", input, got, want)
 		}
+	}
+}
+
+
+func TestNodeTURNStateIsIsolatedAndReplacesRelaySocket(t *testing.T) {
+	a := newNodeTURNState()
+	b := newNodeTURNState()
+	oldConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		oldConn.Close()
+		t.Fatal(err)
+	}
+	defer a.removeAllRelayConns()
+	defer b.removeAllRelayConns()
+
+	key := "127.0.0.1:40000"
+	a.addRelayConn(key, oldConn)
+	if _, ok := b.getRelayConn(key); ok {
+		t.Fatal("second Node observed first Node's TURN relay socket")
+	}
+	a.addRelayConn(key, newConn)
+	if _, ok := a.getRelayConn(key); !ok {
+		t.Fatal("replacement relay socket was not stored")
+	}
+	if _, err := oldConn.WriteTo([]byte{1}, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 9}); err == nil {
+		t.Fatal("replaced relay socket was not closed")
 	}
 }
