@@ -580,8 +580,11 @@ func parseSimpleQuery(raw string) url.Values {
 // never gates the allocation and never removes existing relays — see the
 // comment in the loop below for why treating it as a veto lost connectivity.
 func (n *Node) startTURNBinder(ctx context.Context) {
+	done := make(chan struct{})
+	n.turnBinderDone = done
 	go func() {
 		defer n.wg.Done()
+		defer close(done)
 		defer func() {
 			n.closeTURNRelayListeners()
 			n.turnState.closeAll()
