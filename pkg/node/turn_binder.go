@@ -84,7 +84,7 @@ func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
 	s.mu.Lock()
 	for key, client := range s.clients {
 		if !keep[key] {
-			clients = append(clients, client)
+			if client != nil { clients = append(clients, client) }
 			delete(s.clients, key)
 			if conn := s.clientConns[key]; conn != nil {
 				conns = append(conns, conn)
@@ -136,7 +136,9 @@ func (s *nodeTURNState) closeAll() {
 	var clients []*turn.Client
 	var conns []net.PacketConn
 	s.mu.Lock()
-	for _, client := range s.clients { clients = append(clients, client) }
+	for _, client := range s.clients {
+		if client != nil { clients = append(clients, client) }
+	}
 	for _, conn := range s.clientConns { conns = append(conns, conn) }
 	for _, conn := range s.relayConns { conns = append(conns, conn) }
 	s.clients = make(map[string]*turn.Client)
