@@ -53,15 +53,17 @@ func TestClassifySingleServerNATDoesNotGuessSymmetric(t *testing.T) {
 func TestAggregateNATTypeIsConservative(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		samples []int32
+		samples []natSample
 		want    int32
 		present bool
 	}{
 		{name: "no observations", samples: nil, want: natUnknown, present: false},
-		{name: "all open", samples: []int32{natOpen, natOpen}, want: natOpen, present: true},
-		{name: "all port preserving", samples: []int32{natCone, natCone}, want: natCone, present: true},
-		{name: "mixed mapping", samples: []int32{natCone, natUnknown}, want: natUnknown, present: true},
-		{name: "conflicting classifications", samples: []int32{natOpen, natCone}, want: natUnknown, present: true},
+		{name: "single open observation", samples: []natSample{{serverIP: "192.0.2.1", verdict: natOpen}}, want: natOpen, present: true},
+		{name: "single port-preserving observation", samples: []natSample{{serverIP: "192.0.2.1", verdict: natCone}}, want: natUnknown, present: true},
+		{name: "two independent port-preserving observations", samples: []natSample{{serverIP: "192.0.2.1", verdict: natCone}, {serverIP: "198.51.100.1", verdict: natCone}}, want: natCone, present: true},
+		{name: "same server IP twice", samples: []natSample{{serverIP: "192.0.2.1", verdict: natCone}, {serverIP: "192.0.2.1", verdict: natCone}}, want: natUnknown, present: true},
+		{name: "mixed mapping", samples: []natSample{{serverIP: "192.0.2.1", verdict: natCone}, {serverIP: "198.51.100.1", verdict: natUnknown}}, want: natUnknown, present: true},
+		{name: "conflicting classifications", samples: []natSample{{serverIP: "192.0.2.1", verdict: natOpen}, {serverIP: "198.51.100.1", verdict: natCone}}, want: natUnknown, present: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, present := aggregateNATType(tc.samples)
