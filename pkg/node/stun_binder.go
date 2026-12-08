@@ -847,19 +847,15 @@ func sendSTUNBindingRequestWithNAT(ctx context.Context, conn *net.UDPConn, local
 
 	result := net.UDPAddr{IP: xa.IP, Port: xa.Port}
 
-	// NAT type inference — stored globally so the TURN binder can decide
-	// whether relay allocation is needed. A single-server STUN test can only
-	// distinguish open, cone (port preserved) and port-changed. Port-changed
-	// is classified as symmetric NAT, which is the conservative call: a cone
-	// NAT with restricted port filtering needs no relay, but a symmetric NAT
-	// without one means every hole-punch attempt fails.
+	// A single STUN response is only one mapping sample. A changed mapped
+	// port does not prove symmetric NAT: port-randomizing cone NATs can produce
+	// the same observation. Return natUnknown for that sample and let the Node
+	// binder aggregate all successful UDP observations conservatively.
 	//
-	// Re-detection is allowed in both directions, not just from natUnknown.
-	// NAT topology changes when the node roams (Wi-Fi to cellular, VPN connect,
-	// carrier NAT change); a stale "open/cone" verdict would skip TURN
-	// permanently and the node could never traverse NATs again. All queries
-	// observe the same local endpoint, so concurrent goroutines agree and the
-	// last verdict simply wins.
+	// NAT topology can change while roaming between Wi-Fi, cellular and VPN
+	// networks, so a later complete bind cycle may replace an earlier verdict
+	// in either direction. The callback lets the Node binder collect samples
+	// without allowing response completion order to decide the final verdict.
 	verdict := classifySingleServerNAT(localAddr, &result)
 	switch verdict {
 	case natOpen:
