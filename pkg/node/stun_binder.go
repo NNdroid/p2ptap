@@ -72,6 +72,67 @@ func needsTURN() bool {
 	return t == natSymmetric || t == natUnknown
 }
 
+
+// nodeSTUNState contains observations owned by one Node. The package-level
+// STUN state remains only for the standalone boot binder; ordinary Node
+// instances must never publish or consume one another's NAT observations.
+type nodeSTUNState struct {
+	failedCycles atomic.Int64
+	natType      atomic.Int32
+	udpAddrs     atomic.Pointer[[]multiaddr.Multiaddr]
+	tcpAddrs     atomic.Pointer[[]multiaddr.Multiaddr]
+}
+
+func newNodeSTUNState() *nodeSTUNState {
+	s := &nodeSTUNState{}
+	s.natType.Store(natUnknown)
+	return s
+}
+
+func (s *nodeSTUNState) getNATType() int32 {
+	if s == nil {
+		return natUnknown
+	}
+	return s.natType.Load()
+}
+func (s *nodeSTUNState) setNATType(t int32) {
+	if s != nil {
+		s.natType.Store(t)
+	}
+}
+func (s *nodeSTUNState) needsTURN() bool {
+	t := s.getNATType()
+	return t == natSymmetric || t == natUnknown
+}
+func (s *nodeSTUNState) setUDPAddrs(addrs []multiaddr.Multiaddr) {
+	if s == nil || len(addrs) == 0 {
+		if s != nil { s.udpAddrs.Store(nil) }
+		return
+	}
+	copyAddrs := append([]multiaddr.Multiaddr(nil), addrs...)
+	s.udpAddrs.Store(&copyAddrs)
+}
+func (s *nodeSTUNState) getUDPAddrs() []multiaddr.Multiaddr {
+	if s == nil { return nil }
+	p := s.udpAddrs.Load()
+	if p == nil { return nil }
+	return append([]multiaddr.Multiaddr(nil), (*p)...)
+}
+func (s *nodeSTUNState) setTCPAddrs(addrs []multiaddr.Multiaddr) {
+	if s == nil || len(addrs) == 0 {
+		if s != nil { s.tcpAddrs.Store(nil) }
+		return
+	}
+	copyAddrs := append([]multiaddr.Multiaddr(nil), addrs...)
+	s.tcpAddrs.Store(&copyAddrs)
+}
+func (s *nodeSTUNState) getTCPAddrs() []multiaddr.Multiaddr {
+	if s == nil { return nil }
+	p := s.tcpAddrs.Load()
+	if p == nil { return nil }
+	return append([]multiaddr.Multiaddr(nil), (*p)...)
+}
+
 // stunSuccessThreshold defines how many UDP/TCP successes per cycle are
 // sufficient to stop dispatching further STUN queries.
 const (
@@ -144,7 +205,7 @@ func (n *Node) startSTUNBinder(ctx context.Context) {
 			// all, so hole punching and relay selection are both degraded for
 			// however long STUN stays unreachable. That is not recoverable by the
 			// node itself, so it must reach an operator at LogLevel "info".
-			log.Warn("STUN initial bind failed (NAT type stays %s): %v", natTypeName(detectedNATType.Load()), err)
+			log.Warn("STUN initial bind failed (NAT type stays %s): %v", natTypeName(n.stunNATType()), err)
 		}
 
 		// Adaptive rebind: track consecutive stable cycles to decide interval.
@@ -171,6 +232,42 @@ func (n *Node) startSTUNBinder(ctx context.Context) {
 	}()
 }
 
+
+func (n *Node) stunStateOrGlobal() *nodeSTUNState {
+	if n != nil && n.stunState != nil {
+		return n.stunState
+	}
+	return nil
+}
+func (n *Node) stunNATType() int32 {
+	if s := n.stunStateOrGlobal(); s != nil { return s.getNATType() }
+	return getNATType()
+}
+func (n *Node) setSTUNNATType(t int32) {
+	if s := n.stunStateOrGlobal(); s != nil { s.setNATType(t); return }
+	setNATType(t)
+}
+func (n *Node) stunNeedsTURN() bool {
+	if s := n.stunStateOrGlobal(); s != nil { return s.needsTURN() }
+	return needsTURN()
+}
+func (n *Node) stunUDPAddrs() []multiaddr.Multiaddr {
+	if s := n.stunStateOrGlobal(); s != nil { return s.getUDPAddrs() }
+	return getSTUNReflexiveAddrs()
+}
+func (n *Node) stunTCPAddrs() []multiaddr.Multiaddr {
+	if s := n.stunStateOrGlobal(); s != nil { return s.getTCPAddrs() }
+	return getTCPStunReflexiveAddrs()
+}
+func (n *Node) setSTUNUDPAddrs(a []multiaddr.Multiaddr) {
+	if s := n.stunStateOrGlobal(); s != nil { s.setUDPAddrs(a); return }
+	setSTUNReflexiveAddrs(a)
+}
+func (n *Node) setSTUNTCPAddrs(a []multiaddr.Multiaddr) {
+	if s := n.stunStateOrGlobal(); s != nil { s.setTCPAddrs(a); return }
+	setTCPStunReflexiveAddrs(a)
+}
+
 // adaptiveRebindInterval returns the rebind delay based on consecutive stable cycles.
 func adaptiveRebindInterval(stableCycles int) time.Duration {
 	switch {
@@ -189,8 +286,8 @@ func adaptiveRebindInterval(stableCycles int) time.Duration {
 
 // stunBindOnceChecked runs a STUN bind cycle and reports whether addresses changed.
 func (n *Node) stunBindOnceChecked(ctx context.Context) bool {
-	prevUDP := getSTUNReflexiveAddrs()
-	prevTCP := getTCPStunReflexiveAddrs()
+	prevUDP := n.stunUDPAddrs()
+	prevTCP := n.stunTCPAddrs()
 
 	if err := n.stunBindOnce(ctx); err != nil {
 		log.Debug("STUN binder periodic bind failed: %v", err)
@@ -198,8 +295,8 @@ func (n *Node) stunBindOnceChecked(ctx context.Context) bool {
 	}
 
 	// Compare before/after to detect changes.
-	newUDP := getSTUNReflexiveAddrs()
-	newTCP := getTCPStunReflexiveAddrs()
+	newUDP := n.stunUDPAddrs()
+	newTCP := n.stunTCPAddrs()
 	changed := !equalAddrs(prevUDP, newUDP) || !equalAddrs(prevTCP, newTCP)
 	if changed {
 		log.Info("STUN addresses changed — rebind interval will shrink to 30s")
@@ -302,7 +399,7 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 					return
 				}
 
-				addr, err := stunQuery(cycleCtx, server, serverAddr, isTCP)
+				addr, err := stunQueryWithNAT(cycleCtx, server, serverAddr, isTCP, n.setSTUNNATType)
 				if err != nil {
 					mu.Lock()
 					if isTCP {
@@ -375,20 +472,20 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 	// the operator can tell transient from permanent, and reset on recovery.
 	attempted := udpSuccesses + udpFailures + tcpSuccesses + tcpFailures
 	if udpSuccesses == 0 && tcpSuccesses == 0 && attempted > 0 {
-		wipeouts := stunFailedCycles.Add(1)
+		wipeouts := n.stunStateOrGlobal().failedCycles.Add(1)
 		log.Warn("STUN wipeout (cycle %d in a row): 0/%d UDP and 0/%d TCP servers answered — no server-reflexive address, NAT type is %s",
-			wipeouts, udpSuccesses+udpFailures, tcpSuccesses+tcpFailures, natTypeName(detectedNATType.Load()))
+			wipeouts, udpSuccesses+udpFailures, tcpSuccesses+tcpFailures, natTypeName(n.stunNATType()))
 	} else if udpSuccesses > 0 || tcpSuccesses > 0 {
-		stunFailedCycles.Store(0)
+		n.stunStateOrGlobal().failedCycles.Store(0)
 	}
 
 	// Merge and store UDP addresses
-	mergeAndStoreSTUNAddrs(udpDiscovered, getSTUNReflexiveAddrs(), udpFailures)
+	mergeAndStoreSTUNHelper("UDP STUN", udpDiscovered, n.stunUDPAddrs(), udpFailures, n.setSTUNUDPAddrs)
 	// TCP STUN yields no address to store (see the TCP branch of the query
 	// loop), so nil keeps the previous set unchanged — and the previous set is
 	// always empty, so this is a no-op that also keeps the failure counter
 	// flowing into the same reporting path as UDP.
-	mergeAndStoreTCPSTUNAddrs(nil, getTCPStunReflexiveAddrs(), tcpFailures)
+	mergeAndStoreSTUNHelper("TCP STUN", nil, n.stunTCPAddrs(), tcpFailures, n.setSTUNTCPAddrs)
 
 	return nil
 }
@@ -534,14 +631,23 @@ func normalizeSTUNServer(ctx context.Context, s string) ([]net.Addr, bool, error
 // stunQuery sends a STUN Binding Request and returns the server-reflexive address.
 // Supports both UDP and TCP (RFC 7675) based on the isTCP parameter.
 func stunQuery(ctx context.Context, server string, serverAddr net.Addr, isTCP bool) (net.UDPAddr, error) {
+	return stunQueryWithNAT(ctx, server, serverAddr, isTCP, setNATType)
+}
+
+func stunQueryWithNAT(ctx context.Context, server string, serverAddr net.Addr, isTCP bool, setNAT func(int32)) (net.UDPAddr, error) {
 	if isTCP {
 		return stunQueryTCP(ctx, server, serverAddr)
 	}
-	return stunQueryUDP(ctx, server, serverAddr)
+	return stunQueryUDPWithNAT(ctx, server, serverAddr, setNAT)
 }
 
-// stunQueryUDP performs a UDP STUN query.
+// stunQueryUDP performs a UDP STUN query using the standalone boot binder's
+// NAT state. Node binders call stunQueryUDPWithNAT with their own state setter.
 func stunQueryUDP(ctx context.Context, server string, serverAddr net.Addr) (net.UDPAddr, error) {
+	return stunQueryUDPWithNAT(ctx, server, serverAddr, setNATType)
+}
+
+func stunQueryUDPWithNAT(ctx context.Context, server string, serverAddr net.Addr, setNAT func(int32)) (net.UDPAddr, error) {
 	startTime := time.Now()
 
 	sa := serverAddr.(*net.UDPAddr)
@@ -561,7 +667,7 @@ func stunQueryUDP(ctx context.Context, server string, serverAddr net.Addr) (net.
 	localAddr := udpConn.LocalAddr().(*net.UDPAddr)
 	log.Debug("UDP STUN query: connected to %s via local socket %s", sa.String(), localAddr.String())
 
-	addr, err := sendSTUNBindingRequest(ctx, udpConn, localAddr)
+	addr, err := sendSTUNBindingRequestWithNAT(ctx, udpConn, localAddr, setNAT)
 	if err != nil {
 		return net.UDPAddr{}, fmt.Errorf("UDP STUN query to %s: %w", sa.String(), err)
 	}
@@ -618,6 +724,10 @@ func stunDeadline(ctx context.Context) time.Time {
 
 // sendSTUNBindingRequest sends a UDP STUN Binding Request and parses the response.
 func sendSTUNBindingRequest(ctx context.Context, conn *net.UDPConn, localAddr *net.UDPAddr) (net.UDPAddr, error) {
+	return sendSTUNBindingRequestWithNAT(ctx, conn, localAddr, setNATType)
+}
+
+func sendSTUNBindingRequestWithNAT(ctx context.Context, conn *net.UDPConn, localAddr *net.UDPAddr, setNAT func(int32)) (net.UDPAddr, error) {
 	msg := stun.New()
 	msg.Type = stun.BindingRequest
 	if err := msg.NewTransactionID(); err != nil {
@@ -688,14 +798,14 @@ func sendSTUNBindingRequest(ctx context.Context, conn *net.UDPConn, localAddr *n
 	// last verdict simply wins.
 	if localAddr.IP.Equal(result.IP) {
 		log.Debug("STUN NAT type: open internet (no NAT) — server-reflexive == local address")
-		setNATType(natOpen)
+		setNAT(natOpen)
 	} else if localAddr.Port == result.Port {
 		log.Debug("STUN NAT type: restricted cone NAT (port preserved, IP changed)")
-		setNATType(natCone)
+		setNAT(natCone)
 	} else {
 		log.Debug("STUN NAT type: symmetric NAT — port changed (local=%d, reflexive=%d)",
 			localAddr.Port, result.Port)
-		setNATType(natSymmetric)
+		setNAT(natSymmetric)
 	}
 
 	return result, nil
