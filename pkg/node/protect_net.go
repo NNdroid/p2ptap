@@ -100,14 +100,14 @@ func (p *protectNet) Dial(network, address string) (net.Conn, error) {
 }
 
 func (p *protectNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, error) {
-	// NOTE: we intentionally avoid net.Dialer.DialUDP here because its
-	// netip.AddrPort-based signature is a Go 1.26 addition; the string-based
-	// Dial keeps this wrapper buildable on Go 1.25+. The ICE agent always dials
-	// with a nil laddr, so only the remote address matters.
 	if raddr == nil {
 		return nil, fmt.Errorf("webrtc dial requires a remote UDP address")
 	}
-	d := &net.Dialer{Control: GetSocketControlHook("")}
+	// Use Dialer.Dial rather than the newer netip-based DialUDP API so this
+	// remains compatible with the module's Go version. LocalAddr is part of
+	// transport.Net's contract and must be honored when Pion selects a source
+	// address/interface for an ICE candidate.
+	d := &net.Dialer{LocalAddr: laddr, Control: GetSocketControlHook("")}
 	conn, err := d.Dial(network, raddr.String())
 	if err != nil {
 		return nil, err
@@ -124,7 +124,7 @@ func (p *protectNet) DialTCP(network string, laddr, raddr *net.TCPAddr) (transpo
 	if raddr == nil {
 		return nil, fmt.Errorf("webrtc dial requires a remote TCP address")
 	}
-	d := &net.Dialer{Control: GetSocketControlHook(""), Timeout: 30 * time.Second}
+	d := &net.Dialer{LocalAddr: laddr, Control: GetSocketControlHook(""), Timeout: 30 * time.Second}
 	conn, err := d.Dial(network, raddr.String())
 	if err != nil {
 		return nil, err
