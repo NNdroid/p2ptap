@@ -153,6 +153,20 @@ func (n *Node) isRelayOnlyPeer(pID peer.ID) bool {
 	return n.relayOnlyPeers[pID]
 }
 
+// relayOnlyPeerIDs returns a snapshot of every peer currently marked
+// relay-only, including peers whose ordinary direct-dial retry is in backoff.
+// WebRTC signaling has an independent backoff and must continue to be retried
+// even when the direct multiaddr dialer is cooling down.
+func (n *Node) relayOnlyPeerIDs() []peer.ID {
+	n.relayOnlyMu.RLock()
+	defer n.relayOnlyMu.RUnlock()
+	out := make([]peer.ID, 0, len(n.relayOnlyPeers))
+	for pid := range n.relayOnlyPeers {
+		out = append(out, pid)
+	}
+	return out
+}
+
 // relayUpgradeCandidates returns the relay-only peers that should be tried for a
 // direct upgrade now, skipping peers still inside their exponential backoff or
 // their post-upgrade flap window. Without these gates a peer that can never be
