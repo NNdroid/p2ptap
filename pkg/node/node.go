@@ -91,6 +91,9 @@ type Node struct {
 	// allocates it; the nil fallbacks in config()/SetConfig exist only for test
 	// Nodes built with a bare &Node{}.
 	configPtr *atomic.Pointer[config.Config]
+	// turnState is allocated before libp2p.New so the QUIC socket hook and
+	// AddrsFactory capture the same per-Node TURN resources.
+	turnState *nodeTURNState
 	// advertisedNets is the parsed cache of config.AdvertisedSubnets for the
 	// current snapshot (see advertisedNetsCache / advertisedNets in
 	// node_util.go). Same pointer-to-atomic shape as configPtr so test Nodes
@@ -1571,6 +1574,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// is why the WebRTC ICE server list can be hot-reloaded.
 	cfgSnapshot := new(atomic.Pointer[config.Config])
 	cfgSnapshot.Store(cfg)
+	turnState := newNodeTURNState()
 	// Seed the advertised-subnet cache alongside the config snapshot it is
 	// derived from, so the first data-plane frame takes the cached path.
 	advertisedNetsSlot := new(atomic.Pointer[advertisedNetsCache])
@@ -1634,7 +1638,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 				log.Debug("AddrFactory: injecting %d TCP STUN server-reflexive addr(s): %v", len(tcpStunAddrs), tcpStunAddrs)
 				filtered = append(filtered, tcpStunAddrs...)
 			}
-			turnAddrs := getTURNRelayAddrs()
+			turnAddrs := turnState.getRelayAddrs()
 			if len(turnAddrs) > 0 {
 				log.Debug("AddrFactory: injecting %d TURN relay addr(s): %v", len(turnAddrs), turnAddrs)
 				filtered = append(filtered, turnAddrs...)
@@ -1885,7 +1889,13 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// tunnel. Always wiring the protected manager keeps every QUIC and
 	// WebTransport socket — listening or dialing, enabled or not — on the
 	// physical interface.
-	opts = append(opts, QUICReuseOption(protectedListenUDPForQUIC))
+	opts = append(opts, QUICReuseOption(func(network string, laddr *net.UDPAddr) (net.PacketConn, error) {
+		if conn, ok := turnState.getRelayConn(laddr.String()); ok {
+			log.Debug("QUIC ConnManager: using node TURN relay connection for %s", laddr.String())
+			return conn, nil
+		}
+		return ProtectedListenUDP(network, laddr)
+	}))
 
 	opts = append(opts, libp2p.Transport(
 		func(key crypto.PrivKey, cm *quicreuse.ConnManager, psk pnet.PSK, gater libp2pconnmgr.ConnectionGater, rcmgr network.ResourceManager, transportOpts ...quict.Option) (tpt.Transport, error) {
@@ -2143,6 +2153,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 
 	node := &Node{
 		Host:                 h,
+		turnState:            turnState,
 		DHT:                  kdht,
 		Config:               cfg,
 		configPtr:            cfgSnapshot,
