@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,40 +50,14 @@ type muxEngine struct {
 	// preserve wire order. Independent streams run concurrently.
 }
 
-// muxDataFrameWorkerCount sizes the data-frame pool. The pipeline is mostly
-// CPU work (AEAD open, parse, bookkeeping) with brief channel sends, so 2x
-// NumCPU covers it; clamped for very large and very small hosts.
-func muxDataFrameWorkerCount() int {
-	c := runtime.NumCPU() * 2
-	if c < 4 {
-		c = 4
-	}
-	if c > 32 {
-		c = 32
-	}
-	return c
-}
-
-// muxDataFrameQueueDepth bounds the pool's pending-job queue. Combined with
-// the workers this is the practical accepted-frame ceiling (~depth + workers),
-// well under muxInflightDataFramesMax which remains the accounting limit the
-// submitter checks first. A full queue drops the frame — the same fate a
-// frame suffered at the old fan-out cap, minus the goroutine spike.
-const muxDataFrameQueueDepth = 256
-
-// muxDataJob is one accepted data-channel frame awaiting a pool worker.
-// label/path are the connection's transport label and RemoteMultiaddr render,
-// computed ONCE per stream in the read loop: the old per-frame render re-walked
-// the multiaddr for a value that is immutable per connection.
 // muxInflightStreamsMax caps concurrent inbound mux streams per node. Well
 // above any plausible mesh size (streams are per connection, not per frame);
 // a refusal above it costs an attacker a reset rather than a pinned buffer.
 const muxInflightStreamsMax = 1024
 
-// muxInflightDataFramesMax caps concurrent data-channel frame handlers. One
-// stream is normally processed serially by design (the legacy
-// handleStream/handleRelayStream shape), so this is far above what a single
-// well-behaved peer can queue while the pipeline drains it.
+// muxInflightDataFramesMax caps concurrent data-channel frame handlers
+// across independent streams. Frames within each stream are processed in
+// order; this limit bounds aggregate work across peers.
 const muxInflightDataFramesMax = 1024
 
 func newMuxEngine(n *Node) *muxEngine {
