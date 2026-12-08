@@ -50,30 +50,6 @@ func TestClassifySingleServerNATDoesNotGuessSymmetric(t *testing.T) {
 }
 
 
-func TestAggregateNATTypeIsConservative(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		samples []natSample
-		want    int32
-		present bool
-	}{
-		{name: "no observations", samples: nil, want: natUnknown, present: false},
-		{name: "single open observation", samples: []natSample{{serverIP: "192.0.2.1", verdict: natOpen}}, want: natOpen, present: true},
-		{name: "single port-preserving observation", samples: []natSample{{serverIP: "192.0.2.1", verdict: natCone}}, want: natUnknown, present: true},
-		{name: "two independent port-preserving observations", samples: []natSample{{serverIP: "192.0.2.1", verdict: natCone}, {serverIP: "198.51.100.1", verdict: natCone}}, want: natCone, present: true},
-		{name: "same server IP twice", samples: []natSample{{serverIP: "192.0.2.1", verdict: natCone}, {serverIP: "192.0.2.1", verdict: natCone}}, want: natUnknown, present: true},
-		{name: "mixed mapping", samples: []natSample{{serverIP: "192.0.2.1", verdict: natCone}, {serverIP: "198.51.100.1", verdict: natUnknown}}, want: natUnknown, present: true},
-		{name: "conflicting classifications", samples: []natSample{{serverIP: "192.0.2.1", verdict: natOpen}, {serverIP: "198.51.100.1", verdict: natCone}}, want: natUnknown, present: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, present := aggregateNATType(tc.samples)
-			if got != tc.want || present != tc.present {
-				t.Fatalf("aggregateNATType(%v) = (%d, %v), want (%d, %v)", tc.samples, got, present, tc.want, tc.present)
-			}
-		})
-	}
-}
-
 
 func TestClassifySingleServerNAT(t *testing.T) {
 	cases := []struct {
@@ -89,10 +65,10 @@ func TestClassifySingleServerNAT(t *testing.T) {
 			want:   natOpen,
 		},
 		{
-			name:   "port preserving mapping",
+			name:   "one port-preserving NAT sample is inconclusive",
 			local:  &net.UDPAddr{IP: net.ParseIP("192.168.1.10"), Port: 40000},
 			mapped: &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 40000},
-			want:   natCone,
+			want:   natUnknown,
 		},
 		{
 			name:   "changed port is inconclusive",
@@ -109,3 +85,84 @@ func TestClassifySingleServerNAT(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyNATMappingsUsesSameSocketObservations(t *testing.T) {
+	cases := []struct {
+		name          string
+		local         *net.UDPAddr
+		first         *net.UDPAddr
+		second        *net.UDPAddr
+		wantNAT       int32
+		wantPreserved bool
+	}{
+		{
+			name:          "public endpoint",
+			local:         &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 40000},
+			first:         &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 40000},
+			second:        &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 40000},
+			wantNAT:       natOpen,
+			wantPreserved: true,
+		},
+		{
+			name:          "endpoint independent and port preserving",
+			local:         &net.UDPAddr{IP: net.ParseIP("192.168.1.10"), Port: 40000},
+			first:         &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 40000},
+			second:        &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 40000},
+			wantNAT:       natCone,
+			wantPreserved: true,
+		},
+		{
+			name:          "endpoint independent but translated port",
+			local:         &net.UDPAddr{IP: net.ParseIP("192.168.1.10"), Port: 40000},
+			first:         &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 51000},
+			second:        &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 51000},
+			wantNAT:       natCone,
+			wantPreserved: false,
+		},
+		{
+			name:          "destination dependent mapping",
+			local:         &net.UDPAddr{IP: net.ParseIP("192.168.1.10"), Port: 40000},
+			first:         &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 51000},
+			second:        &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 51001},
+			wantNAT:       natSymmetric,
+			wantPreserved: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotNAT, gotPreserved := classifyNATMappings(tc.local, tc.first, tc.second)
+			if gotNAT != tc.wantNAT || gotPreserved != tc.wantPreserved {
+				t.Fatalf("classifyNATMappings() = (%d, %v), want (%d, %v)", gotNAT, gotPreserved, tc.wantNAT, tc.wantPreserved)
+			}
+		})
+	}
+}
+
+func TestNodeSTUNStateRequiresPortPreservationForDirectAdvertisement(t *testing.T) {
+	state := newNodeSTUNState()
+	state.setNATObservation(natCone, false)
+	if !state.needsTURN() {
+		t.Fatal("cone mapping with translated port must retain TURN fallback")
+	}
+	if state.canAdvertiseReflexiveUDP() {
+		t.Fatal("translated-port mapping must not synthesize listener-port candidates")
+	}
+	state.setNATObservation(natCone, true)
+	if state.needsTURN() {
+		t.Fatal("port-preserving cone mapping should not require TURN")
+	}
+	if !state.canAdvertiseReflexiveUDP() {
+		t.Fatal("port-preserving cone mapping should permit listener-port candidates")
+	}
+}
+
+func TestDetectNATMappingBehaviorRequiresDistinctServerIPs(t *testing.T) {
+	servers := []*net.UDPAddr{
+		{IP: net.ParseIP("192.0.2.1"), Port: 3478},
+		{IP: net.ParseIP("192.0.2.1"), Port: 3479},
+	}
+	if got, preserved, err := detectNATMappingBehavior(t.Context(), servers); err == nil || got != natUnknown || preserved {
+		t.Fatalf("same-IP probe = (%d, %v, %v), want (natUnknown, false, error)", got, preserved, err)
+	}
+}
+
