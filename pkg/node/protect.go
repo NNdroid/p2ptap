@@ -5,9 +5,9 @@ import (
 	"net"
 	"runtime"
 	"strings"
-	"time"
 	"sync"
 	"syscall"
+	"time"
 
 	"p2ptap/pkg/logger"
 )
