@@ -742,3 +742,96 @@ func TestMuxEngineInboundRequestNotStored(t *testing.T) {
 		t.Fatalf("sessions has %d entries after %d inbound requests, want 0", n, frames)
 	}
 }
+
+
+// TestMuxEngineForgedResponsesDoNotCancelLiveSession verifies that forged
+// responses with a live reqID are rejected without consuming the legitimate
+// request session. The real response must still be delivered afterwards.
+func TestMuxEngineForgedResponsesDoNotCancelLiveSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	target := peer.ID("target-peer")
+	forger := peer.ID("forger-peer")
+
+	pipeA1, pipeB1 := net.Pipe()
+	defer pipeA1.Close()
+	defer pipeB1.Close()
+	pipeA2, pipeB2 := net.Pipe()
+	defer pipeA2.Close()
+	defer pipeB2.Close()
+
+	targetStream := &netStream{conn: pipeA1, id: "target", protoID: mux.ControlProtocolID}
+	forgerStream := &netStream{conn: pipeA2, id: "forger", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: ctx})
+	eng.mu.Lock()
+	eng.streams[target] = targetStream
+	eng.mu.Unlock()
+
+	go eng.handleStream(targetStream, target)
+	go eng.handleStream(forgerStream, forger)
+
+	reqCh := make(chan uint32, 1)
+	go func() {
+		buf := make([]byte, maxFrameLen+mux.HeaderLen)
+		for {
+			_, dir, reqID, _, err := mux.ReadFrame(pipeB1, buf)
+			if err != nil {
+				return
+			}
+			if dir == mux.DirRequest {
+				reqCh <- reqID
+				return
+			}
+		}
+	}()
+
+	type outcome struct {
+		resp []byte
+		err  error
+	}
+	outCh := make(chan outcome, 1)
+	go func() {
+		resp, err := eng.SendRecv(target, mux.TagMeta, []byte("body"), 5*time.Second)
+		outCh <- outcome{resp: resp, err: err}
+	}()
+
+	var reqID uint32
+	select {
+	case reqID = <-reqCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for request")
+	}
+
+	// First forge the correct tag on a different peer stream.
+	if _, err := mux.WriteFrame(pipeB2, mux.TagMeta, mux.DirResponse, reqID, []byte("forged-stream")); err != nil {
+		t.Fatalf("wrong-stream forged response write failed: %v", err)
+	}
+	// Then forge the wrong tag on the actual request stream.
+	if _, err := mux.WriteFrame(pipeB1, mux.TagEcho, mux.DirResponse, reqID, []byte("forged-tag")); err != nil {
+		t.Fatalf("wrong-tag forged response write failed: %v", err)
+	}
+	// The legitimate response must still match the original live session.
+	if _, err := mux.WriteFrame(pipeB1, mux.TagMeta, mux.DirResponse, reqID, []byte("legitimate")); err != nil {
+		t.Fatalf("legitimate response write failed: %v", err)
+	}
+
+	select {
+	case got := <-outCh:
+		if got.err != nil {
+			t.Fatalf("SendRecv failed after forged responses: %v", got.err)
+		}
+		if string(got.resp) != "legitimate" {
+			t.Fatalf("response = %q, want %q", got.resp, "legitimate")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SendRecv did not receive the legitimate response")
+	}
+
+	eng.sessionsMu.Lock()
+	remaining := len(eng.sessions)
+	eng.sessionsMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("sessions has %d entries after successful response, want 0", remaining)
+	}
+}

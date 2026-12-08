@@ -180,23 +180,27 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 		case mux.DirResponse:
 			e.sessionsMu.Lock()
 			sess := e.sessions[reqID]
-			if sess != nil && (sess.stream != s || sess.tag != tag) {
-				// A DirResponse is routed by reqID alone otherwise. reqID is a
-				// single global atomic counter starting at 1, so an inbound
-				// peer can open one stream and spray low reqIDs; unknown ones
-				// are dropped silently, and a hit delivers its payload as our
-				// own answer to a live SendRecv. Meta responses are not
-				// authenticated downstream (meta.go checks only an embedded
-				// length) and feed learnMACFromMeta / RegisterIPMAC /
-				// processSubnetRoutes plus a GARP straight into the local LAN.
-				// A legitimate reply always arrives on the stream the request
-				// went out on, carrying the request's tag.
-				log.Warn("mux: dropping forged response reqID=%d tag=%d on stream %s from %s",
-					reqID, tag, sess.stream.ID(), from.ShortString())
-				delete(e.sessions, reqID)
-				sess = nil
+			if sess != nil {
+				if sess.stream != s || sess.tag != tag {
+					// A DirResponse is routed by reqID alone otherwise. reqID is a
+					// single global atomic counter starting at 1, so an inbound
+					// peer can open one stream and spray low reqIDs; unknown ones
+					// are dropped silently, and a hit delivers its payload as our
+					// own answer to a live SendRecv. Meta responses are not
+					// authenticated downstream (meta.go checks only an embedded
+					// length) and feed learnMACFromMeta / RegisterIPMAC /
+					// processSubnetRoutes plus a GARP straight into the local LAN.
+					// A legitimate reply always arrives on the stream the request
+					// went out on, carrying the request's tag. Do not retire the
+					// legitimate session when rejecting a forged response: the
+					// peer that sent this frame does not own that session.
+					log.Warn("mux: dropping forged response reqID=%d tag=%d on stream %s from %s",
+						reqID, tag, sess.stream.ID(), from.ShortString())
+					sess = nil
+				} else {
+					delete(e.sessions, reqID)
+				}
 			}
-			delete(e.sessions, reqID)
 			e.sessionsMu.Unlock()
 			if sess != nil {
 				select {
