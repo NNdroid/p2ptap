@@ -104,6 +104,29 @@ func (s *nodeSTUNState) needsTURN() bool {
 	t := s.getNATType()
 	return t == natSymmetric || t == natUnknown
 }
+
+// canAdvertiseReflexiveUDP is deliberately conservative. A single STUN
+// mapping on a temporary socket cannot prove endpoint-independent mapping;
+// when the mapped port differs, the NAT type is unknown (not necessarily
+// symmetric), and rebinding that IP onto the libp2p listener port would
+// advertise an endpoint that may not exist.
+func (s *nodeSTUNState) canAdvertiseReflexiveUDP() bool {
+	t := s.getNATType()
+	return t == natOpen || t == natCone
+}
+
+func classifySingleServerNAT(local, mapped *net.UDPAddr) int32 {
+	if local == nil || mapped == nil {
+		return natUnknown
+	}
+	if local.IP.Equal(mapped.IP) {
+		return natOpen
+	}
+	if local.Port == mapped.Port {
+		return natCone
+	}
+	return natUnknown
+}
 func (s *nodeSTUNState) setUDPAddrs(addrs []multiaddr.Multiaddr) {
 	if s == nil || len(addrs) == 0 {
 		if s != nil { s.udpAddrs.Store(nil) }
@@ -803,17 +826,17 @@ func sendSTUNBindingRequestWithNAT(ctx context.Context, conn *net.UDPConn, local
 	// permanently and the node could never traverse NATs again. All queries
 	// observe the same local endpoint, so concurrent goroutines agree and the
 	// last verdict simply wins.
-	if localAddr.IP.Equal(result.IP) {
+	verdict := classifySingleServerNAT(localAddr, &result)
+	switch verdict {
+	case natOpen:
 		log.Debug("STUN NAT type: open internet (no NAT) — server-reflexive == local address")
-		setNAT(natOpen)
-	} else if localAddr.Port == result.Port {
-		log.Debug("STUN NAT type: restricted cone NAT (port preserved, IP changed)")
-		setNAT(natCone)
-	} else {
-		log.Debug("STUN NAT type: symmetric NAT — port changed (local=%d, reflexive=%d)",
+	case natCone:
+		log.Debug("STUN NAT type: port-preserving mapping (IP changed)")
+	default:
+		log.Debug("STUN NAT mapping is inconclusive from one server (local port=%d, reflexive port=%d); retaining TURN fallback",
 			localAddr.Port, result.Port)
-		setNAT(natSymmetric)
 	}
+	setNAT(verdict)
 
 	return result, nil
 }
