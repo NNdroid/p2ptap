@@ -5,14 +5,11 @@ import (
 	"testing"
 )
 
-// TestShouldProtectSkipsOverlayAndLoopback pins the socket-protection gate used
-// by every Control hook (P2P dial/listen and the WebUI listener):
-//   - physical / LAN / global / DNS addresses MUST be protected (pinned to the
-//     physical NIC via IP_UNICAST_IF / SO_BINDTODEVICE) so they never loop into
-//     the TAP tunnel under Exit Node;
-//   - loopback, link-local and TAP/mesh OVERLAY addresses (10.0.0.0/8,
-//     172.16.0.0/12, fd00::/8) MUST NOT be protected — a listener bound to a
-//     TAP IP ("strict listener split") must keep egressing via the TAP itself.
+// TestShouldProtectSkipsOverlayAndLoopback pins the socket-protection gate:
+// only addresses inside the configured TAP CIDRs bypass physical socket
+// protection. Other RFC1918, CGNAT and ULA addresses may belong to real LANs
+// and must remain protected. Loopback and link-local addresses are also never
+// pinned to a physical NIC.
 func TestShouldProtectSkipsOverlayAndLoopback(t *testing.T) {
 	previous := overlayCIDRs.Load()
 	setOverlayCIDRs("10.77.0.0/24", "fd42:1234::/64")
@@ -46,6 +43,20 @@ func TestShouldProtectSkipsOverlayAndLoopback(t *testing.T) {
 		if shouldProtect(a) {
 			t.Errorf("shouldProtect(%q) = true, want false (configured overlay/loopback)", a)
 		}
+	}
+}
+
+func TestSetOverlayCIDRsClearsPreviousSnapshot(t *testing.T) {
+	previous := overlayCIDRs.Load()
+	defer overlayCIDRs.Store(previous)
+
+	setOverlayCIDRs("10.88.0.0/24", "fd42:88::/64")
+	if ptr := overlayCIDRs.Load(); ptr == nil || len(*ptr) != 2 {
+		t.Fatalf("configured overlay snapshot = %v, want two prefixes", ptr)
+	}
+	setOverlayCIDRs("", "")
+	if ptr := overlayCIDRs.Load(); ptr == nil || len(*ptr) != 0 {
+		t.Fatalf("empty configuration must clear prior overlay prefixes, got %v", ptr)
 	}
 }
 
