@@ -2059,11 +2059,27 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		)
 	}
 
-	// Initialize Kademlia DHT for peer discovery. Bootstrap is deliberately
-	// deferred until Start has connected a configured bootstrap/static peer;
-	// running it here guarantees an empty routing table and blocks construction
-	// for several seconds without making progress.
-	kdht, err := dht.New(h)
+	// Initialize Kademlia DHT for peer discovery. Supply the configured
+	// bootstrap peers explicitly so the DHT routing table uses the same peers
+	// that Start() connects, then defer Bootstrap() until one is connected.
+	bootstrapInfos := make([]peer.AddrInfo, 0, len(cfg.BootstrapPeers))
+	for _, raw := range cfg.BootstrapPeers {
+		ma, parseErr := multiaddr.NewMultiaddr(raw)
+		if parseErr != nil {
+			continue
+		}
+		info, parseErr := peer.AddrInfoFromP2pAddr(ma)
+		if parseErr == nil {
+			bootstrapInfos = append(bootstrapInfos, *info)
+		}
+	}
+	var kdht *dht.IpfsDHT
+	var err error
+	if len(bootstrapInfos) > 0 {
+		kdht, err = dht.New(h, dht.BootstrapPeers(bootstrapInfos...))
+	} else {
+		kdht, err = dht.New(h)
+	}
 	if err != nil {
 		log.Warn("DHT init error: %v", err)
 	}
