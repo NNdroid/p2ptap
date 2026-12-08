@@ -153,8 +153,14 @@ func TestNodeTURNStateIsIsolated(t *testing.T) {
 	if got, ok := a.getRelayConn(keyA); !ok || got != connA {
 		t.Fatal("node A lost its own relay PacketConn")
 	}
+	if owner, ok := a.relayOwner(keyA); !ok || owner != "turn:relay-a.example:3478" {
+		t.Fatalf("relay owner = %q, %v; want node A's configured TURN server", owner, ok)
+	}
 
 	a.closeAll()
+	if !newControl.closed.Load() {
+		t.Fatal("closing node A did not close its current TURN control socket")
+	}
 	if !connA.closed.Load() {
 		t.Fatal("closing node A did not close its relay PacketConn")
 	}
