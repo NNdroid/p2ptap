@@ -115,6 +115,19 @@ func (s *nodeSTUNState) canAdvertiseReflexiveUDP() bool {
 	return t == natOpen || t == natCone
 }
 
+func aggregateNATType(samples []int32) (int32, bool) {
+	if len(samples) == 0 {
+		return natUnknown, false
+	}
+	verdict := samples[0]
+	for _, sample := range samples[1:] {
+		if sample != verdict {
+			return natUnknown, true
+		}
+	}
+	return verdict, true
+}
+
 func classifySingleServerNAT(local, mapped *net.UDPAddr) int32 {
 	if local == nil || mapped == nil {
 		return natUnknown
@@ -382,6 +395,8 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 
 	var udpDiscovered []multiaddr.Multiaddr
 	var udpSuccesses, udpFailures int
+	var natMu sync.Mutex
+	var natSamples []int32
 	var tcpSuccesses, tcpFailures int
 
 	for _, server := range servers {
@@ -434,7 +449,11 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 					return
 				}
 
-				addr, err := stunQueryWithNAT(cycleCtx, server, serverAddr, isTCP, n.setSTUNNATType)
+				addr, err := stunQueryWithNAT(cycleCtx, server, serverAddr, isTCP, func(verdict int32) {
+					natMu.Lock()
+					natSamples = append(natSamples, verdict)
+					natMu.Unlock()
+				})
 				if err != nil {
 					mu.Lock()
 					if isTCP {
@@ -496,6 +515,16 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 	}
 
 	wg.Wait()
+
+	// A concurrent query must not win the NAT verdict merely because its
+	// response arrived last. Aggregate every successful UDP observation and
+	// retain a usable classification only when all observations agree.
+	natMu.Lock()
+	natVerdict, hasNATVerdict := aggregateNATType(natSamples)
+	natMu.Unlock()
+	if hasNATVerdict {
+		n.setSTUNNATType(natVerdict)
+	}
 
 	elapsed := time.Since(startTime)
 	log.Debug("STUN bind cycle completed in %v: UDP %d/%d, TCP %d/%d",
