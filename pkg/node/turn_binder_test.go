@@ -104,7 +104,8 @@ func TestHasTURNCredentials(t *testing.T) {
 
 
 type turnStateTestPacketConn struct {
-	closed atomic.Bool
+	closed  atomic.Bool
+	onClose func()
 }
 
 func (c *turnStateTestPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
@@ -115,6 +116,9 @@ func (c *turnStateTestPacketConn) WriteTo([]byte, net.Addr) (int, error) {
 	return 0, nil
 }
 func (c *turnStateTestPacketConn) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
 	c.closed.Store(true)
 	return nil
 }
@@ -279,4 +283,23 @@ func TestNodeTURNStateHasAllocationRequiresClientAndRelay(t *testing.T) {
 	delete(state.clients, server)
 	state.mu.Unlock()
 	_ = relay.Close()
+}
+
+
+func TestNodeTURNStateClosesRelayBeforeControlSocket(t *testing.T) {
+	state := newNodeTURNState()
+	control := &turnStateTestPacketConn{}
+	relay := &turnStateTestPacketConn{
+		onClose: func() {
+			if control.closed.Load() {
+				t.Error("TURN control socket closed before relay deallocation")
+			}
+		},
+	}
+	state.clientConns["turn:relay.example:3478"] = control
+	state.addRelayConn("198.51.100.10:50000", "turn:relay.example:3478", relay)
+	state.closeAll()
+	if !relay.closed.Load() || !control.closed.Load() {
+		t.Fatal("TURN relay and control sockets were not both closed")
+	}
 }
