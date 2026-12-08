@@ -362,7 +362,7 @@ func interfaceNameByIP(target net.IP) (string, bool) {
 		return "", false
 	}
 	for _, ifc := range ifaces {
-		if ifc.Flags&net.FlagUp == 0 {
+		if ifc.Flags&net.FlagUp == 0 || isVirtualInterface(ifc.Name) {
 			continue
 		}
 		addrs, err := ifc.Addrs()
