@@ -100,9 +100,9 @@ func (s *nodeSTUNState) setNATType(t int32) {
 	if s == nil {
 		return
 	}
-	// A standalone one-server observation cannot prove port preservation
-	// through a NAT. Only the multi-destination, same-socket probe below may
-	// enable listener-port synthesis.
+	// Publish an inconclusive state first so readers never combine a new
+	// port-preservation bit with a stale confident NAT verdict.
+	s.natType.Store(natUnknown)
 	s.portPreserving.Store(t == natOpen)
 	s.natType.Store(t)
 }
@@ -111,13 +111,15 @@ func (s *nodeSTUNState) setNATObservation(t int32, portPreserving bool) {
 	if s == nil {
 		return
 	}
+	s.natType.Store(natUnknown)
 	s.portPreserving.Store(portPreserving)
 	s.natType.Store(t)
 }
 
 func (s *nodeSTUNState) needsTURN() bool {
 	t := s.getNATType()
-	return t == natSymmetric || t == natUnknown || (t == natCone && !s.portPreserving.Load())
+	return t == natSymmetric || t == natUnknown ||
+		((t == natOpen || t == natCone) && !s.portPreserving.Load())
 }
 
 // canAdvertiseReflexiveUDP is deliberately stricter than the NAT mapping
@@ -126,7 +128,7 @@ func (s *nodeSTUNState) needsTURN() bool {
 // is reachable at the advertised public IP.
 func (s *nodeSTUNState) canAdvertiseReflexiveUDP() bool {
 	t := s.getNATType()
-	return t == natOpen || (t == natCone && s.portPreserving.Load())
+	return (t == natOpen || t == natCone) && s.portPreserving.Load()
 }
 
 // classifyNATMappings compares mappings observed from one local UDP socket
