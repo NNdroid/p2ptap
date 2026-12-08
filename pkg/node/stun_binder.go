@@ -37,6 +37,16 @@ const (
 	natUnknown                // Unknown — need TURN as fallback
 )
 
+// canAdvertiseReflexiveUDP reports whether the STUN probe demonstrated a
+// port-preserving mapping. The binder uses a temporary UDP socket, so its
+// mapped port is not a QUIC listener port. We may reuse the observed public IP
+// with our listener ports only when the NAT preserves source ports; otherwise
+// those synthesized endpoints are not known to be dialable and must not be
+// advertised as direct candidates.
+func canAdvertiseReflexiveUDP(natType int32) bool {
+	return natType == natOpen || natType == natCone
+}
+
 // stunFailedCycles counts consecutive STUN bind cycles in which EVERY query
 // failed. A total wipeout leaves the node with no server-reflexive address, so
 // hole punching has nothing to punch from and NAT traversal silently degrades.
@@ -139,6 +149,7 @@ func (n *Node) startSTUNBinder(ctx context.Context) {
 		defer cancel()
 
 		log.Info("STUN binder: performing initial bind")
+		prevUDP, prevTCP, prevNAT := getSTUNReflexiveAddrs(), getTCPStunReflexiveAddrs(), getNATType()
 		if err := n.stunBindOnce(bindCtx); err != nil {
 			// A failed FIRST bind means the node has no server-reflexive address at
 			// all, so hole punching and relay selection are both degraded for
@@ -146,6 +157,7 @@ func (n *Node) startSTUNBinder(ctx context.Context) {
 			// node itself, so it must reach an operator at LogLevel "info".
 			log.Warn("STUN initial bind failed (NAT type stays %s): %v", natTypeName(detectedNATType.Load()), err)
 		}
+		n.publishSTUNAddressChanges(prevUDP, prevTCP, prevNAT)
 
 		// Adaptive rebind: track consecutive stable cycles to decide interval.
 		stableCycles := 0
