@@ -61,6 +61,66 @@ func retryBootstrap(ctx context.Context, kdht *dht.IpfsDHT) error {
 	return lastErr
 }
 
+
+// bootstrapDHTAfterConfiguredPeer waits for a configured bootstrap/static peer
+// to become connected before running DHT bootstrap. It retries transient
+// routing-table/bootstrap failures with bounded exponential backoff.
+func (n *Node) bootstrapDHTAfterConfiguredPeer() {
+	defer n.wg.Done()
+	if n == nil || n.DHT == nil || n.Host == nil {
+		return
+	}
+
+	cfg := n.config()
+	peerAddrs := make([]string, 0, len(cfg.BootstrapPeers)+len(cfg.StaticPeers))
+	peerAddrs = append(peerAddrs, cfg.BootstrapPeers...)
+	peerAddrs = append(peerAddrs, cfg.StaticPeers...)
+	if len(peerAddrs) == 0 {
+		return
+	}
+
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for _, raw := range peerAddrs {
+			ma, err := multiaddr.NewMultiaddr(raw)
+			if err != nil {
+				continue
+			}
+			info, err := peer.AddrInfoFromP2pAddr(ma)
+			if err != nil || n.Host.Network().Connectedness(info.ID) == network.NotConnected {
+				continue
+			}
+
+			backoff := 5 * time.Second
+			for {
+				ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
+				err := retryBootstrap(ctx, n.DHT)
+				cancel()
+				if err == nil {
+					log.Info("DHT bootstrapped successfully after configured discovery peer connection")
+					return
+				}
+				log.Warn("DHT bootstrap failed after configured peer connected: %v; retrying in %s", err, backoff)
+				select {
+				case <-n.ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				backoff *= 2
+				if backoff > time.Minute {
+					backoff = time.Minute
+				}
+			}
+		}
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func (n *Node) connectWithRetry(pi peer.AddrInfo, peerType string, baseDelay time.Duration, maxRetries int) {
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		select {
