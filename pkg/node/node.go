@@ -244,6 +244,12 @@ type Node struct {
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	wg                   sync.WaitGroup
+	// Peek-map listener state belongs to a Node instance. Package-level sync.Map
+	// values made separate Nodes in the same process share streams and
+	// in-flight-open markers keyed only by peer.ID.
+	peekMapListeners sync.Map
+	peekMapOpening   sync.Map
+
 	// closeOnce makes Close idempotent; it can be invoked from the signal
 	// handler, the tray UI and the web shutdown endpoint concurrently.
 	closeOnce sync.Once
