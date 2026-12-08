@@ -454,12 +454,9 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 		defer permTicker.Stop()
 
 		bind := func() {
-			// The NAT verdict is advisory only. TURN was explicitly configured,
-			// so retain it as a fallback even when the current STUN observation
-			// says that hole punching may work.
-			if !needsTURN() {
-				log.Debug("NAT type is %s — relay not strictly required, but TurnServers was configured so allocating anyway", natTypeName(detectedNATType.Load()))
-			}
+			// TURN is explicitly configured, so it remains available as a
+			// fallback regardless of the current STUN observation. Do not read
+			// package-global NAT state here: it may belong to another Node.
 			if err := n.turnBindOnce(ctx); err != nil {
 				log.Warn("TURN bind cycle failed: %v", err)
 			}
