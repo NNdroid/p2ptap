@@ -707,6 +707,10 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 				log.Debug("TURN server %s already has a live allocation; keeping its existing relay socket", server)
 				return
 			}
+			// A partial/stale allocation must be retired as a unit before a
+				// replacement is created, otherwise its relay conn could outlive
+				// the control client that owns it.
+			n.retireTURNServer(server)
 			log.Debug("TURN allocating from %s", server)
 
 			// Per-server timeout so one slow server cannot stall the cycle.
