@@ -248,8 +248,15 @@ func (p *lsaStreamPool) DropConnStreams(target peer.ID, deadConn network.Conn) b
 	if s == nil {
 		return false
 	}
-	if sc := s.Conn(); sc == nil || sc.RemotePeer() != target ||
-		sc.RemoteMultiaddr().String() != deadConn.RemoteMultiaddr().String() {
+	sc := s.Conn()
+	if sc == nil || sc.RemotePeer() != target {
+		return false
+	}
+	// Logical boot-relay streams have no physical remote multiaddr and must
+	// survive unrelated transport disconnect notifications.
+	streamAddr := sc.RemoteMultiaddr()
+	deadAddr := deadConn.RemoteMultiaddr()
+	if streamAddr == nil || deadAddr == nil || streamAddr.String() != deadAddr.String() {
 		return false
 	}
 	if !ok || !tryLockTimeout(m, peerInvalidateWaitTimeout) {
