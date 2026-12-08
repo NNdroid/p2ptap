@@ -446,6 +446,13 @@ func (n *Node) setSTUNNATType(t int32) {
 	if s := n.stunStateOrGlobal(); s != nil { s.setNATType(t); return }
 	setNATType(t)
 }
+func (n *Node) setSTUNNATObservation(t int32, portPreserving bool) {
+	if s := n.stunStateOrGlobal(); s != nil {
+		s.setNATObservation(t, portPreserving)
+		return
+	}
+	setNATType(t)
+}
 func (n *Node) stunNeedsTURN() bool {
 	if s := n.stunStateOrGlobal(); s != nil { return s.needsTURN() }
 	return needsTURN()
@@ -1035,7 +1042,9 @@ func sendSTUNBindingRequestWithNAT(ctx context.Context, conn *net.UDPConn, local
 		log.Debug("STUN NAT mapping is inconclusive from one server (local port=%d, reflexive port=%d); retaining TURN fallback",
 			localAddr.Port, result.Port)
 	}
-	setNAT(verdict)
+	if setNAT != nil {
+		setNAT(verdict)
+	}
 
 	return result, nil
 }
