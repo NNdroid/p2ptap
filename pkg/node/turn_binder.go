@@ -591,24 +591,25 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// Register new listeners before retiring old ones so a successful
 		// reallocation does not create an avoidable inbound-reachability gap.
 		oldAddrs := n.turnState.getRelayAddrs()
-		newAddrs := append([]multiaddr.Multiaddr(nil), discovered...)
-		newSet := make(map[string]bool, len(discovered))
+		newAddrs := make([]multiaddr.Multiaddr, 0, len(discovered)+len(oldAddrs))
+		newSet := make(map[string]bool, len(discovered)+len(oldAddrs))
 		for _, ma := range discovered {
-			newSet[ma.String()] = true
 			// allocateTURNRelay closes an old listener first when the same
 			// relay endpoint is reallocated onto a replacement PacketConn.
 			if err := n.Host.Network().Listen(ma); err != nil {
 				log.Debug("Failed to add TURN relay listener %s: %v", ma.String(), err)
-			} else {
-				log.Info("TURN relay listener registered: %s", ma.String())
+				continue
 			}
+			newAddrs = append(newAddrs, ma)
+			newSet[ma.String()] = true
+			log.Info("TURN relay listener registered: %s", ma.String())
 		}
 
 		// Keep a previous allocation for a configured server when that
 		// server's refresh failed this cycle. Retiring its listener/socket
 		// would turn a transient control-plane outage into a data-plane outage.
 		keepConnKeys := make(map[string]bool, len(discovered)+len(oldAddrs))
-		for _, ma := range discovered {
+		for _, ma := range newAddrs {
 			if addr, err := manet.ToNetAddr(ma); err == nil {
 				keepConnKeys[addr.String()] = true
 			}
