@@ -393,6 +393,7 @@ func (n *Node) startSTUNBinder(ctx context.Context) {
 
 		log.Info("STUN binder: performing initial bind")
 		prevUDP, prevTCP, prevNAT := n.stunUDPAddrs(), n.stunTCPAddrs(), n.stunNATType()
+		prevCanAdvertise := n.stunCanAdvertiseReflexiveUDP()
 		if err := n.stunBindOnce(bindCtx); err != nil {
 			// A failed FIRST bind means the node has no server-reflexive address at
 			// all, so hole punching and relay selection are both degraded for
@@ -400,7 +401,7 @@ func (n *Node) startSTUNBinder(ctx context.Context) {
 			// node itself, so it must reach an operator at LogLevel "info".
 			log.Warn("STUN initial bind failed (NAT type stays %s): %v", natTypeName(n.stunNATType()), err)
 		}
-		n.publishSTUNAddressChanges(prevUDP, prevTCP, prevNAT)
+		n.publishSTUNAddressChanges(prevUDP, prevTCP, prevNAT, prevCanAdvertise)
 
 		// Adaptive rebind: track consecutive stable cycles to decide interval.
 		stableCycles := 0
@@ -443,6 +444,13 @@ func (n *Node) stunFailedCyclesCounter() *atomic.Int64 {
 func (n *Node) stunNATType() int32 {
 	if s := n.stunStateOrGlobal(); s != nil { return s.getNATType() }
 	return getNATType()
+}
+func (n *Node) stunCanAdvertiseReflexiveUDP() bool {
+	if s := n.stunStateOrGlobal(); s != nil {
+		return s.canAdvertiseReflexiveUDP()
+	}
+	// The standalone one-server binder cannot prove NAT port preservation.
+	return getNATType() == natOpen
 }
 func (n *Node) setSTUNNATType(t int32) {
 	if s := n.stunStateOrGlobal(); s != nil { s.setNATType(t); return }
@@ -505,9 +513,10 @@ func (n *Node) stunBindOnceChecked(ctx context.Context) bool {
 // publishSTUNAddressChanges republishes the current dialable endpoint set
 // through peek-map whenever the per-Node STUN observations or NAT verdict
 // change. AddrsFactory reads the same Node-owned state dynamically.
-func (n *Node) publishSTUNAddressChanges(prevUDP, prevTCP []multiaddr.Multiaddr, prevNAT int32) bool {
+func (n *Node) publishSTUNAddressChanges(prevUDP, prevTCP []multiaddr.Multiaddr, prevNAT int32, prevCanAdvertise bool) bool {
 	changed := !equalAddrs(prevUDP, n.stunUDPAddrs()) ||
-		!equalAddrs(prevTCP, n.stunTCPAddrs()) || prevNAT != n.stunNATType()
+		!equalAddrs(prevTCP, n.stunTCPAddrs()) || prevNAT != n.stunNATType() ||
+		prevCanAdvertise != n.stunCanAdvertiseReflexiveUDP()
 	if changed {
 		log.Info("STUN endpoint state changed — republishing peer addresses")
 		go n.publishPeekMapSelf()
