@@ -11,11 +11,142 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
 	"github.com/pion/logging"
 	turn "github.com/pion/turn/v4"
 )
+
+
+// nodeTURNState owns TURN clients, control sockets, relay sockets and
+// advertised relay endpoints for one Node. The package-level registries below
+// remain only for the standalone p2ptap-boot binder.
+type nodeTURNState struct {
+	mu         sync.RWMutex
+	clients    map[string]*turn.Client
+	clientConns map[string]net.PacketConn
+	relayConns map[string]net.PacketConn
+	relayAddrs atomic.Pointer[[]multiaddr.Multiaddr]
+}
+
+func newNodeTURNState() *nodeTURNState {
+	return &nodeTURNState{
+		clients: make(map[string]*turn.Client),
+		clientConns: make(map[string]net.PacketConn),
+		relayConns: make(map[string]net.PacketConn),
+	}
+}
+
+func (s *nodeTURNState) setRelayAddrs(addrs []multiaddr.Multiaddr) {
+	if s == nil || len(addrs) == 0 {
+		if s != nil { s.relayAddrs.Store(nil) }
+		return
+	}
+	copyAddrs := append([]multiaddr.Multiaddr(nil), addrs...)
+	s.relayAddrs.Store(&copyAddrs)
+}
+
+func (s *nodeTURNState) getRelayAddrs() []multiaddr.Multiaddr {
+	if s == nil { return nil }
+	p := s.relayAddrs.Load()
+	if p == nil { return nil }
+	return append([]multiaddr.Multiaddr(nil), (*p)...)
+}
+
+func (s *nodeTURNState) addClient(key string, client *turn.Client, conn net.PacketConn) {
+	if s == nil {
+		if client != nil { client.Close() }
+		if conn != nil { _ = conn.Close() }
+		return
+	}
+	s.mu.Lock()
+	oldClient, oldConn := s.clients[key], s.clientConns[key]
+	s.clients[key], s.clientConns[key] = client, conn
+	s.mu.Unlock()
+	if oldClient != nil && oldClient != client { oldClient.Close() }
+	if oldConn != nil && oldConn != conn { _ = oldConn.Close() }
+}
+
+func (s *nodeTURNState) clientsSnapshot() map[string]*turn.Client {
+	out := make(map[string]*turn.Client)
+	if s == nil { return out }
+	s.mu.RLock()
+	for k, v := range s.clients { out[k] = v }
+	s.mu.RUnlock()
+	return out
+}
+
+func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
+	if s == nil { return }
+	var clients []*turn.Client
+	var conns []net.PacketConn
+	s.mu.Lock()
+	for key, client := range s.clients {
+		if !keep[key] {
+			clients = append(clients, client)
+			delete(s.clients, key)
+			if conn := s.clientConns[key]; conn != nil {
+				conns = append(conns, conn)
+				delete(s.clientConns, key)
+			}
+		}
+	}
+	s.mu.Unlock()
+	for _, client := range clients { client.Close() }
+	for _, conn := range conns { _ = conn.Close() }
+}
+
+func (s *nodeTURNState) addRelayConn(key string, conn net.PacketConn) {
+	if s == nil {
+		if conn != nil { _ = conn.Close() }
+		return
+	}
+	s.mu.Lock()
+	old := s.relayConns[key]
+	s.relayConns[key] = conn
+	s.mu.Unlock()
+	if old != nil && old != conn { _ = old.Close() }
+}
+
+func (s *nodeTURNState) getRelayConn(key string) (net.PacketConn, bool) {
+	if s == nil { return nil, false }
+	s.mu.RLock()
+	conn, ok := s.relayConns[key]
+	s.mu.RUnlock()
+	return conn, ok
+}
+
+func (s *nodeTURNState) removeRelayConnsNotIn(keep map[string]bool) {
+	if s == nil { return }
+	var conns []net.PacketConn
+	s.mu.Lock()
+	for key, conn := range s.relayConns {
+		if !keep[key] {
+			conns = append(conns, conn)
+			delete(s.relayConns, key)
+		}
+	}
+	s.mu.Unlock()
+	for _, conn := range conns { _ = conn.Close() }
+}
+
+func (s *nodeTURNState) closeAll() {
+	if s == nil { return }
+	var clients []*turn.Client
+	var conns []net.PacketConn
+	s.mu.Lock()
+	for _, client := range s.clients { clients = append(clients, client) }
+	for _, conn := range s.clientConns { conns = append(conns, conn) }
+	for _, conn := range s.relayConns { conns = append(conns, conn) }
+	s.clients = make(map[string]*turn.Client)
+	s.clientConns = make(map[string]net.PacketConn)
+	s.relayConns = make(map[string]net.PacketConn)
+	s.relayAddrs.Store(nil)
+	s.mu.Unlock()
+	for _, client := range clients { client.Close() }
+	for _, conn := range conns { _ = conn.Close() }
+}
 
 // turnRelayAddrs holds the TURN relay multiaddrs discovered via allocation.
 var turnRelayAddrs atomic.Pointer[[]multiaddr.Multiaddr]
@@ -44,8 +175,12 @@ var turnRelayConns = struct {
 
 func addTURNRelayConn(key string, conn net.PacketConn) {
 	turnRelayConns.Lock()
+	old := turnRelayConns.m[key]
 	turnRelayConns.m[key] = conn
 	turnRelayConns.Unlock()
+	if old != nil && old != conn {
+		_ = old.Close()
+	}
 }
 
 func getTURNRelayConn(key string) (net.PacketConn, bool) {
@@ -126,9 +261,24 @@ func removeTURNClientConnsNotIn(keepKeys map[string]bool) {
 
 func addTURNClient(key string, client *turn.Client, conn net.PacketConn) {
 	turnClients.Lock()
+	oldClient := turnClients.m[key]
 	turnClients.m[key] = client
 	turnClients.Unlock()
-	addTURNClientConn(key, conn)
+
+	turnClientConns.Lock()
+	oldConn := turnClientConns.m[key]
+	turnClientConns.m[key] = conn
+	turnClientConns.Unlock()
+
+	// A refresh uses the same server URL key. Replacing the map entry without
+	// closing the previous Pion client and its separately-owned UDP socket
+	// leaked one allocation, socket and receive goroutine every cycle.
+	if oldClient != nil && oldClient != client {
+		_ = oldClient.Close()
+	}
+	if oldConn != nil && oldConn != conn {
+		_ = oldConn.Close()
+	}
 }
 
 func getTURNClient(key string) (*turn.Client, bool) {
@@ -286,8 +436,8 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 	go func() {
 		defer n.wg.Done()
 		defer func() {
-			removeAllTURNClients()
-			removeAllTURNRelayConns()
+			n.closeTURNRelayListeners()
+			n.turnState.closeAll()
 			log.Debug("TURN binder stopped")
 		}()
 
@@ -307,40 +457,26 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 		permTicker := time.NewTicker(60 * time.Second)
 		defer permTicker.Stop()
 
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			// The NAT verdict is advisory only — it explains whether relay is *needed*,
-			// it must never veto an allocation or tear one down. This binder only
-			// runs when TurnServers was configured, so the user explicitly asked for
-			// relay endpoints; the classification that could deny them is a single
-			// server-reflexive observation, which can only separate open, cone and
-			// port-changed and which is re-derived every cycle, so it can flip both
-			// ways with no warning. Skipping here was already a bug (a cone verdict
-			// vetoed relay the user asked for); tearing the relays down on top of
-			// it made the flip destructive — a peer behind symmetric NAT needs the
-			// relay endpoint while hole punching is what carries the data, so
-			// removing it is how a node goes from "connects via relay" to "never
-			// connects". Log the verdict instead and let hole punching and relay
-			// coexist; relay is a fallback resource, not the data path.
-			if !n.stunNeedsTURN() {
-				log.Debug("NAT type is %s — relay not strictly required, but TurnServers was configured so allocating anyway", natTypeName(n.stunNATType()))
-			}
-
+		bind := func() {
+			// TURN is explicitly configured, so it remains available as a
+			// fallback regardless of the current STUN observation. Do not read
+			// package-global NAT state here: it may belong to another Node.
 			if err := n.turnBindOnce(ctx); err != nil {
 				log.Warn("TURN bind cycle failed: %v", err)
 			}
+		}
+		// Allocate once after the STUN warm-up. Permission refreshes below must
+		// never create a new TURN allocation or replace its UDP sockets.
+		bind()
 
+		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-permTicker.C:
 				n.refreshTURNPermissions()
 			case <-ticker.C:
+				bind()
 			}
 		}
 	}()
@@ -428,35 +564,48 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 	log.Debug("TURN bind cycle completed in %v: %d success, %d failure(s)", elapsed, successes, failures)
 
 	if len(discovered) > 0 {
-		// Two-phase commit: new relays are already in the global maps (added
-		// by allocateTURNRelay). Now clean up old clients/conns that are no
-		// longer needed, keeping previous relays alive if all new allocations
-		// failed (handled in the else branch below).
-		removeTURNClientsNotIn(successServers)
+		// Register new listeners before retiring old ones so a successful
+		// reallocation does not create an avoidable inbound-reachability gap.
+		oldAddrs := n.turnState.getRelayAddrs()
+		newSet := make(map[string]bool, len(discovered))
+		for _, ma := range discovered {
+			newSet[ma.String()] = true
+			// allocateTURNRelay closes an old listener first when the same
+			// relay endpoint is reallocated onto a replacement PacketConn.
+			if err := n.Host.Network().Listen(ma); err != nil {
+				log.Debug("Failed to add TURN relay listener %s: %v", ma.String(), err)
+			} else {
+				log.Info("TURN relay listener registered: %s", ma.String())
+			}
+		}
 
-		// Build a set of keep-keys from the new relay addresses
+		// A listener is a resource too: explicitly unregister relay addresses
+		// that disappeared in this successful allocation generation.
+		for _, ma := range oldAddrs {
+			if !newSet[ma.String()] {
+				if err := n.Host.Network().ListenClose(ma); err != nil {
+					log.Debug("Failed to close stale TURN relay listener %s: %v", ma.String(), err)
+				}
+			}
+		}
+
 		keepConnKeys := make(map[string]bool, len(discovered))
 		for _, ma := range discovered {
 			if addr, err := manet.ToNetAddr(ma); err == nil {
 				keepConnKeys[addr.String()] = true
 			}
 		}
-		removeTURNRelayConnsNotIn(keepConnKeys)
+		n.turnState.removeClientsNotIn(successServers)
+		n.turnState.removeRelayConnsNotIn(keepConnKeys)
 
 		log.Info("TURN relay addresses UPDATED: %v", discovered)
-		setTURNRelayAddrs(discovered)
-
-		for _, ma := range discovered {
-			go func(ma multiaddr.Multiaddr) {
-				if err := n.Host.Network().Listen(ma); err != nil {
-					log.Debug("Failed to add TURN relay listener %s: %v", ma.String(), err)
-				} else {
-					log.Info("TURN relay listener registered: %s", ma.String())
-				}
-			}(ma)
-		}
+		n.turnState.setRelayAddrs(discovered)
+		// Authorize already-discovered peers immediately after allocation;
+		// waiting for the first 60-second refresh leaves the fresh relay unable
+		// to accept inbound QUIC packets during its initial lifetime.
+		n.refreshTURNPermissions()
 	} else {
-		prevAddrs := getTURNRelayAddrs()
+		prevAddrs := n.turnState.getRelayAddrs()
 		if len(prevAddrs) > 0 {
 			log.Warn("TURN bind cycle produced no results — keeping %d previous relay address(es)", len(prevAddrs))
 		} else {
@@ -622,12 +771,21 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 
 	log.Info("TURN relay allocated: %s (relay=%s)", ma.String(), relayAddrStr)
 
+	// If this allocation reuses the previous relayed endpoint, detach its
+	// listener before replacing the PacketConn stored behind that endpoint.
+	// Otherwise libp2p could retain a listener bound to the old closed socket.
+	if _, exists := n.turnState.getRelayConn(relayAddrStr); exists {
+		if err := n.Host.Network().ListenClose(ma); err != nil {
+			log.Debug("Failed to rotate existing TURN listener %s: %v", ma.String(), err)
+		}
+	}
+
 	// Store connection for OverrideListenUDP using "ip:port" key format
 	// matching laddr.String() in the OverrideListenUDP callback
-	addTURNRelayConn(relayAddrStr, relay)
+	n.turnState.addRelayConn(relayAddrStr, relay)
 
 	// Store client and its control conn for permission refresh (keyed by server URL)
-	addTURNClient(serverURL, client, conn)
+	n.turnState.addClient(serverURL, client, conn)
 
 	return []multiaddr.Multiaddr{ma}, nil
 }
@@ -642,12 +800,7 @@ func (n *Node) refreshTURNPermissions() {
 
 	log.Debug("TURN permissions: creating permissions for %d peer address(es)", len(addrs))
 
-	turnClients.RLock()
-	clients := make(map[string]*turn.Client, len(turnClients.m))
-	for k, v := range turnClients.m {
-		clients[k] = v
-	}
-	turnClients.RUnlock()
+	clients := n.turnState.clientsSnapshot()
 
 	for serverURL, client := range clients {
 		log.Debug("TURN permissions: refreshing for server %s", serverURL)
@@ -659,25 +812,66 @@ func (n *Node) refreshTURNPermissions() {
 	}
 }
 
-// collectPeerAddresses gathers addresses of CURRENTLY CONNECTED peers for
-// TURN permission creation. Only peers with an active connection are included
-// — peers in the peerstore that are disconnected are excluded, saving
-// unnecessary TURN permission messages and relay bandwidth.
+// collectPeerAddresses gathers public endpoint IPs for every known peer, not
+// just currently connected peers. An inbound peer cannot be connected yet by
+// definition; without its advertised public endpoint the TURN server drops
+// its first QUIC packets before the peer can establish a session.
 func (n *Node) collectPeerAddresses() []net.Addr {
-	addrs := make([]net.Addr, 0, 16)
+	if n == nil || n.Host == nil {
+		return nil
+	}
+	addrs := make([]net.Addr, 0, 32)
 	seen := make(map[string]bool)
-
+	peers := make(map[peer.ID]struct{})
 	for _, pid := range n.Host.Network().Peers() {
+		peers[pid] = struct{}{}
+	}
+	for _, pid := range n.Host.Peerstore().Peers() {
+		peers[pid] = struct{}{}
+	}
+
+	for pid := range peers {
 		for _, ma := range n.Host.Peerstore().Addrs(pid) {
 			addr := extractIPFromMultiaddr(ma)
-			if addr != nil && !seen[addr.String()] {
-				seen[addr.String()] = true
+			if addr == nil {
+				continue
+			}
+			// The QUIC relay data plane is UDP; TCP endpoints cannot be
+			// used to authorize an inbound TURN/QUIC packet.
+			udpAddr, ok := addr.(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			ip := udpAddr.IP
+			// TURN permissions are IP-scoped. Avoid wasting permission
+			// transactions on loopback, link-local and private LAN endpoints;
+			// the peer's public/reflexive endpoint is the useful candidate.
+			if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			key := ip.String()
+			if !seen[key] {
+				seen[key] = true
 				addrs = append(addrs, addr)
 			}
 		}
 	}
 
 	return addrs
+}
+
+// closeTURNRelayListeners unregisters every relay multiaddr owned by this
+// binder before its PacketConns are closed during node shutdown.
+func (n *Node) closeTURNRelayListeners() {
+	if n == nil || n.Host == nil {
+		return
+	}
+	for _, ma := range n.turnState.getRelayAddrs() {
+		if err := n.Host.Network().ListenClose(ma); err != nil {
+			log.Debug("Failed to close TURN relay listener %s during shutdown: %v", ma.String(), err)
+		}
+	}
+	n.turnState.setRelayAddrs(nil)
 }
 
 // extractIPFromMultiaddr extracts a net.Addr from a multiaddr.
