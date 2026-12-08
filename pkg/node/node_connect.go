@@ -84,15 +84,26 @@ func (n *Node) bootstrapDHTAfterConfiguredPeer() {
 			}
 			info, err := peer.AddrInfoFromP2pAddr(ma)
 			if err == nil && n.Host.Network().Connectedness(info.ID) != network.NotConnected {
+				backoff := 5 * time.Second
+			for {
 				ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
 				err := retryBootstrap(ctx, n.DHT)
 				cancel()
-				if err != nil {
-					log.Warn("DHT bootstrap failed after configured peer connected: %v (discovery may still work via mDNS/static peers)", err)
-				} else {
+				if err == nil {
 					log.Info("DHT bootstrapped successfully after discovery peer connection")
+					return
 				}
-				return
+				log.Warn("DHT bootstrap failed after configured peer connected: %v; retrying in %s", err, backoff)
+				select {
+				case <-n.ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				backoff *= 2
+				if backoff > time.Minute {
+					backoff = time.Minute
+				}
+			}
 			}
 		}
 		select {
