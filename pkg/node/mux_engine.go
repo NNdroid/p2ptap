@@ -286,13 +286,15 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 	m := e.peerMuLocked(target)
 	e.mu.Unlock()
 
+	// Serialize only stream acquisition and the frame write. Waiting for a
+	// response while holding this mutex blocks every other control request to
+	// this peer (including SeqSync and LSA) behind one slow Echo/Meta request.
 	m.Lock()
-	defer m.Unlock()
-
 	ctx, cancel := context.WithTimeout(e.node.ctx, timeout)
 	defer cancel()
 	s := e.getOrOpenLocked(ctx, target)
 	if s == nil {
+		m.Unlock()
 		return nil, fmt.Errorf("mux: cannot open stream to %s", target.ShortString())
 	}
 
@@ -307,23 +309,45 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 	e.sessions[reqID] = sess
 	e.sessionsMu.Unlock()
 
-	defer func() {
+	removeSession := func() {
 		e.sessionsMu.Lock()
 		delete(e.sessions, reqID)
 		e.sessionsMu.Unlock()
-	}()
-
-	if _, err := mux.WriteFrame(s, tag, mux.DirRequest, reqID, payload); err != nil {
-		return nil, err
 	}
+	if _, err := mux.WriteFrame(s, tag, mux.DirRequest, reqID, payload); err != nil {
+		removeSession()
+		// A failed write means this cached stream cannot be trusted. Use an
+		// identity check so a concurrently replaced stream is never removed.
+		e.closeStreamIfCurrent(target, s)
+		m.Unlock()
+		return nil, fmt.Errorf("mux: write request (tag=%d, target=%s): %w", tag, target.ShortString(), err)
+	}
+	m.Unlock()
 
 	select {
 	case resp := <-sess.respCh:
+		removeSession()
 		return resp, nil
 	case <-ctx.Done():
-		// There is no separate time.After arm: ctx already carries this
-		// timeout, so one was unreachable. It cost a second timer per request
-		// and, worse, would have reported a node shutdown as "request timeout".
+		removeSession()
+		// A timeout is a useful dead-stream signal only when no other request
+		// is still using this stream. Reacquire the per-peer write lock before
+		// checking so a new request cannot race between the check and removal.
+		m.Lock()
+		e.sessionsMu.Lock()
+		pending := false
+		for _, other := range e.sessions {
+			if other.stream == s {
+				pending = true
+				break
+			}
+		}
+		e.sessionsMu.Unlock()
+		if !pending {
+			e.closeStreamIfCurrent(target, s)
+		}
+		m.Unlock()
+
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("mux: request timeout (tag=%d, target=%s): %w", tag, target.ShortString(), ctx.Err())
 		}
@@ -340,6 +364,21 @@ func (e *muxEngine) closeLocked(target peer.ID) {
 	e.mu.Unlock()
 	if ok {
 		s.Close()
+	}
+}
+
+// closeStreamIfCurrent removes a cached stream only when it is still the
+// stream whose operation failed. A replacement installed by another lifecycle
+// path must not be closed by a late timeout from the old stream.
+func (e *muxEngine) closeStreamIfCurrent(target peer.ID, expected network.Stream) {
+	e.mu.Lock()
+	current := e.streams[target]
+	if current == expected {
+		delete(e.streams, target)
+	}
+	e.mu.Unlock()
+	if current == expected {
+		_ = expected.Close()
 	}
 }
 
@@ -372,8 +411,14 @@ func (e *muxEngine) DropConnStreams(target peer.ID, deadConn network.Conn) bool 
 	if s == nil {
 		return false
 	}
-	if sc := s.Conn(); sc == nil || sc.RemotePeer() != target ||
-		sc.RemoteMultiaddr().String() != deadConn.RemoteMultiaddr().String() {
+	sc := s.Conn()
+	if sc == nil || sc.RemotePeer() != target {
+		return false
+	}
+	// Logical boot-relay streams intentionally expose no physical multiaddr.
+	streamAddr := sc.RemoteMultiaddr()
+	deadAddr := deadConn.RemoteMultiaddr()
+	if streamAddr == nil || deadAddr == nil || streamAddr.String() != deadAddr.String() {
 		return false
 	}
 	if !ok || !tryLockTimeout(m, peerInvalidateWaitTimeout) {
