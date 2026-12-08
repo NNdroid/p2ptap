@@ -327,8 +327,8 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 			// removing it is how a node goes from "connects via relay" to "never
 			// connects". Log the verdict instead and let hole punching and relay
 			// coexist; relay is a fallback resource, not the data path.
-			if !needsTURN() {
-				log.Debug("NAT type is %s — relay not strictly required, but TurnServers was configured so allocating anyway", natTypeName(detectedNATType.Load()))
+			if !n.stunNeedsTURN() {
+				log.Debug("NAT type is %s — relay not strictly required, but TurnServers was configured so allocating anyway", natTypeName(n.stunNATType()))
 			}
 
 			if err := n.turnBindOnce(ctx); err != nil {
