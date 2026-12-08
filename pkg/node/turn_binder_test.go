@@ -124,6 +124,15 @@ func (c *turnStateTestPacketConn) SetWriteDeadline(time.Time) error { return nil
 
 func TestNodeTURNStateIsIsolated(t *testing.T) {
 	a, b := newNodeTURNState(), newNodeTURNState()
+
+	// Replacing an allocation for the same server URL must release its old
+	// control socket instead of leaking one UDP socket per refresh cycle.
+	oldControl, newControl := &turnStateTestPacketConn{}, &turnStateTestPacketConn{}
+	a.addClient("turn:relay.example:3478", nil, oldControl)
+	a.addClient("turn:relay.example:3478", nil, newControl)
+	if !oldControl.closed.Load() {
+		t.Fatal("replacing a TURN client did not close its previous control socket")
+	}
 	addr, err := multiaddr.NewMultiaddr("/ip4/198.51.100.10/udp/50000/quic-v1")
 	if err != nil { t.Fatal(err) }
 	connA := &turnStateTestPacketConn{}
