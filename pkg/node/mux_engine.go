@@ -100,10 +100,24 @@ type muxDataJob struct {
 // false when the queue is full (caller drops the frame and releases its
 // inflight slot).
 func (e *muxEngine) submitDataFrame(job muxDataJob) bool {
+	if e == nil {
+		return false
+	}
+	// Serialize lazy startup/submission against shutdown. Sending is
+	// non-blocking, so this lifecycle lock cannot park a stream reader.
+	e.dataPoolMu.Lock()
+	defer e.dataPoolMu.Unlock()
+	if e.dataPoolClosed {
+		return false
+	}
 	e.dataPoolOnce.Do(func() {
 		e.dataJobs = make(chan muxDataJob, muxDataFrameQueueDepth)
 		for i := 0; i < muxDataFrameWorkerCount(); i++ {
-			go e.runDataWorker()
+			e.dataPoolWG.Add(1)
+			go func() {
+				defer e.dataPoolWG.Done()
+				e.runDataWorker()
+			}()
 		}
 	})
 	select {
@@ -112,6 +126,23 @@ func (e *muxEngine) submitDataFrame(job muxDataJob) bool {
 	default:
 		return false
 	}
+}
+
+// CloseDataWorkers rejects new work, drains accepted jobs and waits for every
+// worker to exit. Node.Close calls this after invalidating mux streams.
+func (e *muxEngine) CloseDataWorkers() {
+	if e == nil {
+		return
+	}
+	e.dataPoolMu.Lock()
+	if !e.dataPoolClosed {
+		e.dataPoolClosed = true
+		if e.dataJobs != nil {
+			close(e.dataJobs)
+		}
+	}
+	e.dataPoolMu.Unlock()
+	e.dataPoolWG.Wait()
 }
 
 // runDataWorker drains the data-job queue. The workers live for the engine's
