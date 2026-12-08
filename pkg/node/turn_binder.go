@@ -634,9 +634,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 					continue
 				}
 			}
-			if err := n.CloseListenAddrs(ma); err != nil {
-				log.Debug("Failed to close stale TURN relay listener %s: %v", ma.String(), err)
-			}
+			n.CloseListenAddrs(ma)
 		}
 
 		// Keep clients for every still-configured server, even if a transient
@@ -666,9 +664,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 					continue
 				}
 			}
-			if err := n.CloseListenAddrs(ma); err != nil {
-				log.Debug("Failed to close removed TURN relay listener %s: %v", ma.String(), err)
-			}
+			n.CloseListenAddrs(ma)
 		}
 		n.turnState.removeClientsNotIn(configuredServers)
 		n.turnState.removeRelayConnsNotIn(keepConnKeys)
@@ -842,9 +838,7 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 	// listener before replacing the PacketConn stored behind that endpoint.
 	// Otherwise libp2p could retain a listener bound to the old closed socket.
 	if _, exists := n.turnState.getRelayConn(relayAddrStr); exists {
-		if err := n.CloseListenAddrs(ma); err != nil {
-			log.Debug("Failed to rotate existing TURN listener %s: %v", ma.String(), err)
-		}
+		n.CloseListenAddrs(ma)
 	}
 
 	// Store connection for OverrideListenUDP using "ip:port" key format
@@ -935,9 +929,7 @@ func (n *Node) closeTURNRelayListeners() {
 		return
 	}
 	for _, ma := range n.turnState.getRelayAddrs() {
-		if err := n.CloseListenAddrs(ma); err != nil {
-			log.Debug("Failed to close TURN relay listener %s during shutdown: %v", ma.String(), err)
-		}
+		n.CloseListenAddrs(ma)
 	}
 	n.turnState.setRelayAddrs(nil)
 }
