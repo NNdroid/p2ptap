@@ -4716,6 +4716,7 @@ func (n *Node) Close() error {
 			func() error { n.metaPool.InvalidateAll(); return nil },
 			func() error { n.echoPool.InvalidateAll(); return nil },
 			func() error { n.muxEngine.InvalidateAll(); return nil },
+			func() error { n.muxEngine.CloseDataWorkers(); return nil },
 		}
 		var poolWG sync.WaitGroup
 		poolWG.Add(len(steps))
