@@ -1057,7 +1057,6 @@ func (n *Node) refreshTURNPermissions() bool {
 			if client == nil {
 				continue
 			}
-			serverURL, client := serverURL, client
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
