@@ -503,11 +503,12 @@ func adaptiveRebindInterval(stableCycles int) time.Duration {
 // stunBindOnceChecked runs a STUN bind cycle and reports whether addresses changed.
 func (n *Node) stunBindOnceChecked(ctx context.Context) bool {
 	prevUDP, prevTCP, prevNAT := n.stunUDPAddrs(), n.stunTCPAddrs(), n.stunNATType()
+	prevCanAdvertise := n.stunCanAdvertiseReflexiveUDP()
 	if err := n.stunBindOnce(ctx); err != nil {
 		log.Debug("STUN binder periodic bind failed: %v", err)
 		return false
 	}
-	return n.publishSTUNAddressChanges(prevUDP, prevTCP, prevNAT)
+	return n.publishSTUNAddressChanges(prevUDP, prevTCP, prevNAT, prevCanAdvertise)
 }
 
 // publishSTUNAddressChanges republishes the current dialable endpoint set
