@@ -16,12 +16,18 @@ func TestNodeSTUNStateIsIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.setNATType(natCone)
+	a.setNATObservation(natCone, true)
 	a.setUDPAddrs([]multiaddr.Multiaddr{addr})
 	a.failedCycles.Add(2)
 
 	if got := b.getNATType(); got != natUnknown {
 		t.Fatalf("second node NAT type = %d, want natUnknown (%d)", got, natUnknown)
+	}
+	if b.canAdvertiseReflexiveUDP() {
+		t.Fatal("second node inherited first node's port-preserving NAT capability")
+	}
+	if !a.canAdvertiseReflexiveUDP() {
+		t.Fatal("first node lost its own port-preserving NAT capability")
 	}
 	if got := b.getUDPAddrs(); len(got) != 0 {
 		t.Fatalf("second node inherited UDP STUN addresses: %v", got)
