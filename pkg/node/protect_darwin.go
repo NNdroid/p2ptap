@@ -47,13 +47,11 @@ func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
 		return nil
 	}
 
-	// Bind the socket to the physical adapter for BOTH address families.
+	// Bind the socket to the route-selected adapter for BOTH address families.
 	// On macOS, IP_BOUND_IF (0x19) applies only to IPv4 sockets and
 	// IPV6_BOUND_IF (0x7d) only to IPv6 sockets; setting the wrong one returns
-	// EINVAL, which we ignore — this mirrors the Windows IP_UNICAST_IF /
-	// IPV6_UNICAST_IF dual-bind so every P2P socket (v4 or v6) egresses via the
-	// physical interface instead of looping back into the TAP tunnel under Exit
-	// Node mode.
+	// EINVAL, which we ignore. Route-selected binding preserves secondary-LAN
+	// paths while the default-egress fallback avoids Exit Node routing loops.
 	_ = bindBoundIf(fd, ifIndex, false)
 	_ = bindBoundIf(fd, ifIndex, true)
 	return nil
