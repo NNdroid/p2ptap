@@ -1321,32 +1321,24 @@ type peekMapStreamWrapper struct {
 	s  network.Stream
 }
 
-// peekMapListeners tracks which bootstrap peers we already have a long-lived
-// listener stream open to, so we never open the channel twice for the same peer.
-var peekMapListeners sync.Map // peer.ID -> *peekMapStreamWrapper
-
-// peekMapOpening dedups concurrent ensurePeekMapListener calls during multi-transport
-// connection events so only ONE stream is opened to a bootstrap peer at a time.
-var peekMapOpening sync.Map // peer.ID -> struct{}
-
 // ensurePeekMapListener opens (if not already open) a long-lived peek-map
 // listener stream to the given bootstrap peer and announces our node info to the
 // broadcast channel. It is idempotent per bootstrap peer and safe to call from
 // both the startup loop and the connection event handler.
 func (n *Node) ensurePeekMapListener(bsPeer peer.ID) {
-	if _, loaded := peekMapListeners.Load(bsPeer); loaded {
+	if _, loaded := n.peekMapListeners.Load(bsPeer); loaded {
 		log.Debug("Peek-map listener for %s already open, skipping duplicate", bsPeer.ShortString())
 		return
 	}
-	if _, inFlight := peekMapOpening.LoadOrStore(bsPeer, struct{}{}); inFlight {
+	if _, inFlight := n.peekMapOpening.LoadOrStore(bsPeer, struct{}{}); inFlight {
 		log.Debug("Peek-map listener for %s opening in-flight, skipping duplicate trigger", bsPeer.ShortString())
 		return
 	}
 
 	go func() {
-		defer peekMapOpening.Delete(bsPeer)
+		defer n.peekMapOpening.Delete(bsPeer)
 
-		if _, loaded := peekMapListeners.Load(bsPeer); loaded {
+		if _, loaded := n.peekMapListeners.Load(bsPeer); loaded {
 			return
 		}
 
@@ -1355,7 +1347,7 @@ func (n *Node) ensurePeekMapListener(bsPeer peer.ID) {
 			return
 		}
 		wrapper := &peekMapStreamWrapper{s: s}
-		if _, loaded := peekMapListeners.LoadOrStore(bsPeer, wrapper); loaded {
+		if _, loaded := n.peekMapListeners.LoadOrStore(bsPeer, wrapper); loaded {
 			_ = s.Close()
 			return
 		}
@@ -1363,7 +1355,7 @@ func (n *Node) ensurePeekMapListener(bsPeer peer.ID) {
 		go func() {
 			defer func() {
 				_ = s.Close()
-				peekMapListeners.Delete(bsPeer)
+				n.peekMapListeners.Delete(bsPeer)
 				log.Info("Peek-map listener stream to %s closed", bsPeer.ShortString())
 				// Auto-reconnect: if the underlying libp2p connection is still alive
 				// (e.g. stream timed out or was reset) but we never fully disconnected,
@@ -1466,7 +1458,7 @@ func (n *Node) publishPeekMapNodeInfo(s network.Stream) error {
 // publishPeekMapSelf broadcasts our node info to ALL open peek-map listeners.
 // Used for unsolicited state updates (e.g. name/IP/MAC change) at runtime.
 func (n *Node) publishPeekMapSelf() {
-	peekMapListeners.Range(func(k, v interface{}) bool {
+	n.peekMapListeners.Range(func(k, v interface{}) bool {
 		bsPeer := k.(peer.ID)
 		wrapper := v.(*peekMapStreamWrapper)
 		wrapper.mu.Lock()
@@ -1499,7 +1491,7 @@ func (n *Node) peekMapAnnounceLoop() {
 			// Only announce if we have at least one open listener; otherwise
 			// there is nothing to publish to and the call would be a no-op.
 			hasListener := false
-			peekMapListeners.Range(func(k, v interface{}) bool {
+			n.peekMapListeners.Range(func(k, v interface{}) bool {
 				hasListener = true
 				return false
 			})
