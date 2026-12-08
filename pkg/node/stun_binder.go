@@ -115,15 +115,30 @@ func (s *nodeSTUNState) canAdvertiseReflexiveUDP() bool {
 	return t == natOpen || t == natCone
 }
 
-func aggregateNATType(samples []int32) (int32, bool) {
+type natSample struct {
+	serverIP string
+	verdict  int32
+}
+
+func aggregateNATType(samples []natSample) (int32, bool) {
 	if len(samples) == 0 {
 		return natUnknown, false
 	}
-	verdict := samples[0]
-	for _, sample := range samples[1:] {
-		if sample != verdict {
+	verdict := samples[0].verdict
+	servers := make(map[string]struct{})
+	for _, sample := range samples {
+		if sample.verdict != verdict {
 			return natUnknown, true
 		}
+		if sample.serverIP != "" {
+			servers[sample.serverIP] = struct{}{}
+		}
+	}
+	// A single port-preserving mapping does not distinguish endpoint-
+	// independent mapping from a destination-dependent mapping. Require
+	// independent server IPs before synthesizing listener-port candidates.
+	if verdict == natCone && len(servers) < 2 {
+		return natUnknown, true
 	}
 	return verdict, true
 }
@@ -396,7 +411,7 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 	var udpDiscovered []multiaddr.Multiaddr
 	var udpSuccesses, udpFailures int
 	var natMu sync.Mutex
-	var natSamples []int32
+	var natSamples []natSample
 	var tcpSuccesses, tcpFailures int
 
 	for _, server := range servers {
@@ -451,7 +466,11 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 
 				addr, err := stunQueryWithNAT(cycleCtx, server, serverAddr, isTCP, func(verdict int32) {
 					natMu.Lock()
-					natSamples = append(natSamples, verdict)
+					serverIP := ""
+					if udpAddr, ok := serverAddr.(*net.UDPAddr); ok && udpAddr.IP != nil {
+						serverIP = udpAddr.IP.String()
+					}
+					natSamples = append(natSamples, natSample{serverIP: serverIP, verdict: verdict})
 					natMu.Unlock()
 				})
 				if err != nil {
