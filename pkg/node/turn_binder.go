@@ -797,7 +797,11 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// Authorize already-discovered peers immediately after allocation;
 		// waiting for the first 60-second refresh leaves the fresh relay unable
 		// to accept inbound QUIC packets during its initial lifetime.
-		n.refreshTURNPermissions()
+		if n.refreshTURNPermissions() {
+			// Refresh failures may have retired an existing allocation. Re-run
+			// the missing-allocation sweep now instead of waiting five minutes.
+			return n.turnBindOnce(ctx)
+		}
 	} else {
 		prevAddrs := n.turnState.getRelayAddrs()
 		// Even when every new allocation fails, prune resources for servers
