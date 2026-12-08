@@ -334,3 +334,29 @@ func TestIsTURNPeerPublicIPFiltersOverlayAndPrivateRanges(t *testing.T) {
 		})
 	}
 }
+
+func TestTurnRelayAddrKeyAcceptsQUICMultiaddrs(t *testing.T) {
+	for _, input := range []string{
+		"/ip4/198.51.100.10/udp/50000/quic-v1",
+		"/ip6/2001:db8::10/udp/50001/quic-v1",
+	} {
+		ma, err := multiaddr.NewMultiaddr(input)
+		if err != nil {
+			t.Fatalf("NewMultiaddr(%q): %v", input, err)
+		}
+		key, ok := turnRelayAddrKey(ma)
+		if !ok {
+			t.Fatalf("turnRelayAddrKey(%q) rejected a valid UDP relay address", input)
+		}
+		if key == "" {
+			t.Fatalf("turnRelayAddrKey(%q) returned an empty key", input)
+		}
+	}
+	invalid, err := multiaddr.NewMultiaddr("/ip4/198.51.100.10/tcp/50000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key, ok := turnRelayAddrKey(invalid); ok {
+		t.Fatalf("turnRelayAddrKey(%q) = %q, true; want unsupported", invalid, key)
+	}
+}
