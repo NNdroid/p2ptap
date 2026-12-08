@@ -77,10 +77,11 @@ func needsTURN() bool {
 // STUN state remains only for the standalone boot binder; ordinary Node
 // instances must never publish or consume one another's NAT observations.
 type nodeSTUNState struct {
-	failedCycles atomic.Int64
-	natType      atomic.Int32
-	udpAddrs     atomic.Pointer[[]multiaddr.Multiaddr]
-	tcpAddrs     atomic.Pointer[[]multiaddr.Multiaddr]
+	failedCycles  atomic.Int64
+	natType       atomic.Int32
+	portPreserving atomic.Bool
+	udpAddrs      atomic.Pointer[[]multiaddr.Multiaddr]
+	tcpAddrs      atomic.Pointer[[]multiaddr.Multiaddr]
 }
 
 func newNodeSTUNState() *nodeSTUNState {
@@ -96,62 +97,64 @@ func (s *nodeSTUNState) getNATType() int32 {
 	return s.natType.Load()
 }
 func (s *nodeSTUNState) setNATType(t int32) {
-	if s != nil {
-		s.natType.Store(t)
+	if s == nil {
+		return
 	}
+	// A standalone one-server observation cannot prove port preservation
+	// through a NAT. Only the multi-destination, same-socket probe below may
+	// enable listener-port synthesis.
+	s.portPreserving.Store(t == natOpen)
+	s.natType.Store(t)
 }
+
+func (s *nodeSTUNState) setNATObservation(t int32, portPreserving bool) {
+	if s == nil {
+		return
+	}
+	s.portPreserving.Store(portPreserving)
+	s.natType.Store(t)
+}
+
 func (s *nodeSTUNState) needsTURN() bool {
 	t := s.getNATType()
-	return t == natSymmetric || t == natUnknown
+	return t == natSymmetric || t == natUnknown || (t == natCone && !s.portPreserving.Load())
 }
 
-// canAdvertiseReflexiveUDP is an advertising gate, not a complete RFC NAT
-// behavior classification. natCone means the successful temporary probes all
-// preserved their source ports; any changed or conflicting sample is
-// natUnknown, because rebinding that public IP onto a libp2p listener port
-// would otherwise advertise an endpoint that may not exist.
+// canAdvertiseReflexiveUDP is deliberately stricter than the NAT mapping
+// classification: a cone mapping with a translated source port may be
+// endpoint-independent, but it does not prove that the libp2p listener port
+// is reachable at the advertised public IP.
 func (s *nodeSTUNState) canAdvertiseReflexiveUDP() bool {
 	t := s.getNATType()
-	return t == natOpen || t == natCone
+	return t == natOpen || (t == natCone && s.portPreserving.Load())
 }
 
-type natSample struct {
-	serverIP string
-	verdict  int32
-}
-
-func aggregateNATType(samples []natSample) (int32, bool) {
-	if len(samples) == 0 {
+// classifyNATMappings compares mappings observed from one local UDP socket
+// when sending to distinct STUN server IPs. Different external mappings prove
+// destination-dependent mapping; identical mappings prove endpoint-independent
+// mapping for the tested destinations. Port preservation is tracked separately.
+func classifyNATMappings(local, first, second *net.UDPAddr) (int32, bool) {
+	if local == nil || first == nil || second == nil || first.IP == nil || second.IP == nil {
 		return natUnknown, false
 	}
-	verdict := samples[0].verdict
-	servers := make(map[string]struct{})
-	for _, sample := range samples {
-		if sample.verdict != verdict {
-			return natUnknown, true
-		}
-		if sample.serverIP != "" {
-			servers[sample.serverIP] = struct{}{}
-		}
+	if !first.IP.Equal(second.IP) || first.Port != second.Port {
+		return natSymmetric, false
 	}
-	// A single port-preserving mapping does not distinguish endpoint-
-	// independent mapping from a destination-dependent mapping. Require
-	// independent server IPs before synthesizing listener-port candidates.
-	if verdict == natCone && len(servers) < 2 {
-		return natUnknown, true
+	portPreserving := first.Port == local.Port
+	if local.IP != nil && local.IP.Equal(first.IP) && portPreserving {
+		return natOpen, true
 	}
-	return verdict, true
+	return natCone, portPreserving
 }
 
+// classifySingleServerNAT is intentionally conservative: one mapping sample
+// cannot distinguish endpoint-independent from destination-dependent mapping.
 func classifySingleServerNAT(local, mapped *net.UDPAddr) int32 {
 	if local == nil || mapped == nil {
 		return natUnknown
 	}
-	if local.IP.Equal(mapped.IP) {
+	if local.IP != nil && local.IP.Equal(mapped.IP) && local.Port == mapped.Port {
 		return natOpen
-	}
-	if local.Port == mapped.Port {
-		return natCone
 	}
 	return natUnknown
 }
