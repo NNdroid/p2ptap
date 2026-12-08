@@ -48,3 +48,26 @@ func TestClassifySingleServerNATDoesNotGuessSymmetric(t *testing.T) {
 		t.Fatal("inconclusive NAT mapping must not be advertised as listener-port-preserving")
 	}
 }
+
+
+func TestAggregateNATTypeIsConservative(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		samples []int32
+		want    int32
+		present bool
+	}{
+		{name: "no observations", samples: nil, want: natUnknown, present: false},
+		{name: "all open", samples: []int32{natOpen, natOpen}, want: natOpen, present: true},
+		{name: "all port preserving", samples: []int32{natCone, natCone}, want: natCone, present: true},
+		{name: "mixed mapping", samples: []int32{natCone, natUnknown}, want: natUnknown, present: true},
+		{name: "conflicting classifications", samples: []int32{natOpen, natCone}, want: natUnknown, present: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, present := aggregateNATType(tc.samples)
+			if got != tc.want || present != tc.present {
+				t.Fatalf("aggregateNATType(%v) = (%d, %v), want (%d, %v)", tc.samples, got, present, tc.want, tc.present)
+			}
+		})
+	}
+}
