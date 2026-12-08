@@ -570,6 +570,10 @@ func (n *Node) dispatchBootRelayControlStream(st *bootRelayCtrlStream) {
 		// without this case it would fall into default: and be closed before
 		// reaching the prober, making ProbeTapForward falsely time out.
 		n.handleTapProbeAck(st)
+	case WebRTCSignalProtocolID:
+		// WebRTC ICE signaling must traverse boot-relay too, so relay-only peers
+		// can exchange candidates and upgrade to a direct path.
+		n.handleWebRTCSignal(st)
 	case MuxControlProtocolID:
 		// A relay-only peer reaches us through the boot-relay control tunnel. Its
 		// /p2ptap/ctrl mux channel carries SeqSync/LSA/Meta/Echo for that peer,
