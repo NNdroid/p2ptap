@@ -583,9 +583,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// that disappeared in this successful allocation generation.
 		for _, ma := range oldAddrs {
 			if !newSet[ma.String()] {
-				if err := n.CloseListenAddrs(ma); err != nil {
-					log.Debug("Failed to close stale TURN relay listener %s: %v", ma.String(), err)
-				}
+				n.CloseListenAddrs(ma)
 			}
 		}
 
