@@ -81,12 +81,10 @@ func DetectDefaultEgressInterface() {
 	}
 }
 
-// GetDefaultEgressInterface returns the cached default egress interface. If
-// startup detection never ran, it triggers a (best-effort) detection now.
-// GetDefaultEgressInterfaceForAddress returns the cached physical egress
-// interface for the address family used by address. IPv4 callers should keep
-// using GetDefaultEgressInterface for backwards compatibility.
-func GetDefaultEgressInterfaceForAddress(address string) (index uint32, name string, err error) {
+// getDefaultEgressInterfaceForAddress selects the cached physical egress
+// interface matching the destination address family. It never substitutes an
+// IPv4 interface for an IPv6 destination.
+func getDefaultEgressInterfaceForAddress(address string) (index uint32, name string, err error) {
 	host, _, splitErr := net.SplitHostPort(address)
 	if splitErr != nil { host = address }
 	ip := net.ParseIP(host)
@@ -104,6 +102,8 @@ func GetDefaultEgressInterfaceForAddress(address string) (index uint32, name str
 	return defaultEgress6Index, defaultEgress6Name, defaultEgress6Err
 }
 
+// GetDefaultEgressInterface returns the cached IPv4 default egress interface.
+// If startup detection has not run, it triggers best-effort detection.
 func GetDefaultEgressInterface() (index uint32, name string, err error) {
 	defaultEgressMu.RLock()
 	if defaultEgressDone {
@@ -368,7 +368,7 @@ func dialInterfaceForAddress(address string) string {
 			}
 		}
 	}
-	if _, name, err := GetDefaultEgressInterfaceForAddress(net.JoinHostPort(host, port)); err == nil {
+	if _, name, err := getDefaultEgressInterfaceForAddress(net.JoinHostPort(host, port)); err == nil {
 		return name
 	}
 	return ""
@@ -402,7 +402,7 @@ func listenerInterfaceForAddress(address string) string {
 		}
 		// Concrete IP but not owned by any local interface: fall through.
 	}
-	if _, name, err := GetDefaultEgressInterfaceForAddress(address); err == nil && name != "" {
+	if _, name, err := getDefaultEgressInterfaceForAddress(address); err == nil && name != "" {
 		return name
 	}
 	return ""
