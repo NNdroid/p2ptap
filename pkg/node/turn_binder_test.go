@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/multiformats/go-multiaddr"
+	turn "github.com/pion/turn/v4"
 )
 
 // TestUsableTURNServersSplitsOnCredentials is the regression test for
