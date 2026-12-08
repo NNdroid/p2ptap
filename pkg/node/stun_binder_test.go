@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"net"
 	"testing"
 
@@ -161,7 +162,7 @@ func TestDetectNATMappingBehaviorRequiresDistinctServerIPs(t *testing.T) {
 		{IP: net.ParseIP("192.0.2.1"), Port: 3478},
 		{IP: net.ParseIP("192.0.2.1"), Port: 3479},
 	}
-	if got, preserved, err := detectNATMappingBehavior(t.Context(), servers); err == nil || got != natUnknown || preserved {
+	if got, preserved, err := detectNATMappingBehavior(context.Background(), servers); err == nil || got != natUnknown || preserved {
 		t.Fatalf("same-IP probe = (%d, %v, %v), want (natUnknown, false, error)", got, preserved, err)
 	}
 }
