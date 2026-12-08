@@ -76,20 +76,11 @@ func getPrimaryPhysicalInterface() (index uint32, name string, err error) {
 	return 0, "", net.InvalidAddrError("no physical active IPv4 interface found")
 }
 
-// protectSocketOS binds the socket's outbound interface to the physical adapter
-// via IP_UNICAST_IF (IPv4) / IPV6_UNICAST_IF (IPv6). This is the Windows
-// equivalent of Linux SO_BINDTODEVICE and is the primary P2P-loop prevention on
-// this platform: every P2P socket — dial AND listen, since libp2p reuses the
-// QUIC listen socket for dialing — is pinned to the real physical NIC, so even
-// after an Exit Node installs a /1 default route pointing at the TAP tunnel, the
-// P2P control plane still egresses via the physical NIC and never loops back
-// into the tunnel. There is no need to also install /32 host routes: the socket
-// binding is more specific than any route and cannot be shadowed by the /1 or
-// /24 capture routes.
-//
-// The interface index comes from the startup-cached default egress (see protect.go);
-// it is refreshed on roam by CheckAndUpdatePhysicalGateway calling
-// RefreshDefaultEgressInterface.
+// protectSocketOS binds the socket's outbound interface via IP_UNICAST_IF
+// (IPv4) / IPV6_UNICAST_IF (IPv6). For outbound dials, wanIfName is selected
+// from the kernel's route to the remote endpoint, preserving secondary-LAN
+// routes. Wildcard listeners and failed route lookups fall back to the cached
+// physical default egress so Exit Node routes cannot capture P2P traffic.
 func protectSocketOS(fd uintptr, wanIfName, network, targetAddress string) error {
 	var idx uint32
 	name := wanIfName
