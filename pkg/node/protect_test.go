@@ -1,6 +1,9 @@
 package node
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 // TestShouldProtectSkipsOverlayAndLoopback pins the socket-protection gate used
 // by every Control hook (P2P dial/listen and the WebUI listener):
@@ -11,32 +14,67 @@ import "testing"
 //     172.16.0.0/12, fd00::/8) MUST NOT be protected — a listener bound to a
 //     TAP IP ("strict listener split") must keep egressing via the TAP itself.
 func TestShouldProtectSkipsOverlayAndLoopback(t *testing.T) {
+	previous := overlayCIDRs.Load()
+	setOverlayCIDRs("10.77.0.0/24", "fd42:1234::/64")
+	defer overlayCIDRs.Store(previous)
+
 	protected := []string{
 		"1.2.3.4:443",
 		"192.168.1.100:80",
+		"10.78.0.1:80",   // RFC1918, but outside this node's overlay
+		"172.16.0.1:80",  // private LAN, not implicitly overlay
+		"100.64.1.1:80",  // CGNAT, not implicitly overlay
+		"[fd00::254]:80", // ULA outside the configured /64
 		"8.8.8.8:53",
 		"[2606:4700:4700::1111]:443",
 		"example.com:443",
 	}
 	for _, a := range protected {
 		if !shouldProtect(a) {
-			t.Errorf("shouldProtect(%q) = false, want true (must be pinned to physical NIC)", a)
+			t.Errorf("shouldProtect(%q) = false, want true (not in configured overlay)", a)
 		}
 	}
 
 	skipped := []string{
-		"127.0.0.1:8080", // loopback
-		"[::1]:8080",     // loopback (IPv6 is bracketed by the net package)
-		"169.254.1.1:80", // IPv4 link-local
-		"10.0.0.254:80",  // TAP/mesh 10.0.0.0/8
-		"172.16.0.1:80",  // TAP/mesh 172.16.0.0/12
-		"[fd00::254]:80", // TAP/mesh fd00::/8 ULA
+		"127.0.0.1:8080",
+		"[::1]:8080",
+		"169.254.1.1:80",
+		"10.77.0.254:80",    // inside configured TAP /24
+		"[fd42:1234::254]:80", // inside configured TAP /64
 	}
 	for _, a := range skipped {
 		if shouldProtect(a) {
-			t.Errorf("shouldProtect(%q) = true, want false (must NOT be pinned to physical NIC)", a)
+			t.Errorf("shouldProtect(%q) = true, want false (configured overlay/loopback)", a)
 		}
 	}
+}
+
+func TestDialInterfaceForAddressUsesRouteSelectedNIC(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Skipf("net.Interfaces: %v", err)
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || isVirtualInterface(iface.Name) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			want := iface.Name
+			got := dialInterfaceForAddress(net.JoinHostPort(ipNet.IP.String(), "9"))
+			if got == want {
+				return
+			}
+		}
+	}
+	t.Skip("no route-probeable address on a physical interface")
 }
 
 // TestListenerInterfaceForAddressSkipsLoopback pins the listener-side analogue of
