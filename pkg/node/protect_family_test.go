@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestgetDefaultEgressInterfaceForAddressSelectsFamily(t *testing.T) {
+func TestDefaultEgressInterfaceForAddressSelectsFamily(t *testing.T) {
 	defaultEgressMu.Lock()
 	old4Index, old4Name, old4Err := defaultEgressIndex, defaultEgressName, defaultEgressErr
 	old6Index, old6Name, old6Err := defaultEgress6Index, defaultEgress6Name, defaultEgress6Err
@@ -32,7 +32,7 @@ func TestgetDefaultEgressInterfaceForAddressSelectsFamily(t *testing.T) {
 	}
 }
 
-func TestgetDefaultEgressInterfaceForAddressDoesNotUseIPv4ForIPv6(t *testing.T) {
+func TestDefaultEgressInterfaceForAddressDoesNotUseIPv4ForIPv6(t *testing.T) {
 	defaultEgressMu.Lock()
 	old4Index, old4Name, old4Err := defaultEgressIndex, defaultEgressName, defaultEgressErr
 	old6Index, old6Name, old6Err := defaultEgress6Index, defaultEgress6Name, defaultEgress6Err
