@@ -550,7 +550,8 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 	var udpDiscovered []multiaddr.Multiaddr
 	var udpSuccesses, udpFailures int
 	var natMu sync.Mutex
-	var natSamples []natSample
+	var natProbeServers []*net.UDPAddr
+	natProbeSeen := make(map[string]bool)
 	var tcpSuccesses, tcpFailures int
 
 	for _, server := range servers {
@@ -602,16 +603,18 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 				if cycleCtx.Err() != nil {
 					return
 				}
-
-				addr, err := stunQueryWithNAT(cycleCtx, server, serverAddr, isTCP, func(verdict int32) {
+				if udpAddr, ok := serverAddr.(*net.UDPAddr); ok && udpAddr.IP != nil {
 					natMu.Lock()
-					serverIP := ""
-					if udpAddr, ok := serverAddr.(*net.UDPAddr); ok && udpAddr.IP != nil {
-						serverIP = udpAddr.IP.String()
+					key := udpAddr.IP.String()
+					if !natProbeSeen[key] {
+						natProbeSeen[key] = true
+						copyAddr := *udpAddr
+						natProbeServers = append(natProbeServers, &copyAddr)
 					}
-					natSamples = append(natSamples, natSample{serverIP: serverIP, verdict: verdict})
 					natMu.Unlock()
-				})
+				}
+
+				addr, err := stunQueryWithNAT(cycleCtx, server, serverAddr, isTCP, nil)
 				if err != nil {
 					mu.Lock()
 					if isTCP {
@@ -674,14 +677,22 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 
 	wg.Wait()
 
-	// A concurrent query must not win the NAT verdict merely because its
-	// response arrived last. Aggregate every successful UDP observation and
-	// retain a usable classification only when all observations agree.
+	// NAT mapping behavior must be measured from one local UDP socket
+	// against multiple distinct destinations. The parallel address-discovery
+	// queries above each use temporary sockets and cannot safely classify
+	// endpoint-dependent mapping.
 	natMu.Lock()
-	natVerdict, hasNATVerdict := aggregateNATType(natSamples)
+	probeServers := append([]*net.UDPAddr(nil), natProbeServers...)
 	natMu.Unlock()
-	if hasNATVerdict {
-		n.setSTUNNATType(natVerdict)
+	natVerdict, portPreserving, natErr := detectNATMappingBehavior(cycleCtx, probeServers)
+	if natErr != nil {
+		if cycleCtx.Err() == nil {
+			n.setSTUNNATObservation(natUnknown, false)
+			log.Debug("STUN NAT mapping probe inconclusive: %v", natErr)
+		}
+	} else {
+		n.setSTUNNATObservation(natVerdict, portPreserving)
+		log.Debug("STUN NAT mapping result: %s (port-preserving=%v)", natTypeName(natVerdict), portPreserving)
 	}
 
 	elapsed := time.Since(startTime)
