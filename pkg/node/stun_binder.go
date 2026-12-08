@@ -239,6 +239,11 @@ func detectNATMappingBehavior(ctx context.Context, candidates []*net.UDPAddr) (i
 	if len(servers) < 2 {
 		return natUnknown, false, fmt.Errorf("need at least two distinct STUN server IPs in one address family")
 	}
+	// Two successful mappings are sufficient; allow two additional candidates
+	// so an unavailable STUN endpoint does not force an inconclusive result.
+	if len(servers) > 4 {
+		servers = servers[:4]
+	}
 
 	// Ask the kernel which local address routes to the first STUN server, then
 	// bind one unconnected socket to that address. All subsequent destinations
