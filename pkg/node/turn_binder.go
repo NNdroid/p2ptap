@@ -581,9 +581,15 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 		case <-time.After(15 * time.Second):
 		}
 
+		// Pion's RelayConn refreshes its TURN allocation for the server-
+		// granted lifetime. This slower ticker is only a recovery sweep for
+		// servers whose allocation is missing or was retired after repeated
+		// permission-refresh failures; turnBindOnce skips healthy allocations.
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 
+		// Reconcile peer permissions more frequently so newly discovered
+		// peers are authorized without replacing the underlying allocation.
 		permTicker := time.NewTicker(60 * time.Second)
 		defer permTicker.Stop()
 
