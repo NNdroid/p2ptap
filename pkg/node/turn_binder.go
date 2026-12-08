@@ -604,7 +604,11 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-permTicker.C:
-				n.refreshTURNPermissions()
+				if n.refreshTURNPermissions() {
+					// A sustained permission-refresh failure retires only the
+					// affected server allocation; immediately recreate that one.
+					bind()
+				}
 			case <-ticker.C:
 				bind()
 			}
@@ -676,6 +680,10 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 			default:
 			}
 
+			if n.turnState.hasAllocation(server) {
+				log.Debug("TURN server %s already has a live allocation; keeping its existing relay socket", server)
+				return
+			}
 			log.Debug("TURN allocating from %s", server)
 
 			// Per-server timeout so one slow server cannot stall the cycle.
@@ -962,26 +970,49 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 }
 
 // refreshTURNPermissions creates TURN permissions for known peer addresses.
-func (n *Node) refreshTURNPermissions() {
+func (n *Node) refreshTURNPermissions() bool {
 	addrs := n.collectPeerAddresses()
 	if len(addrs) == 0 {
 		log.Debug("TURN permissions: no peer addresses to authorize")
-		return
+		return false
 	}
 
 	log.Debug("TURN permissions: creating permissions for %d peer address(es)", len(addrs))
-
+	type refreshResult struct {
+		serverURL string
+		err       error
+	}
+	results := make([]refreshResult, 0)
 	n.turnState.forEachClient(func(serverURL string, client *turn.Client) {
 		if client == nil {
 			return
 		}
 		log.Debug("TURN permissions: refreshing for server %s", serverURL)
-		if err := client.CreatePermission(addrs...); err != nil {
+		err := client.CreatePermission(addrs...)
+		results = append(results, refreshResult{serverURL: serverURL, err: err})
+		if err != nil {
 			log.Warn("TURN permission refresh failed for %s: %v", serverURL, err)
 		} else {
 			log.Debug("TURN permissions: success for %s (%d addresses)", serverURL, len(addrs))
 		}
 	})
+
+	rebind := false
+	for _, result := range results {
+		if n.turnState.recordClientRefresh(result.serverURL, result.err) {
+			log.Warn("TURN server %s failed three consecutive permission refreshes; retiring its allocation", result.serverURL)
+			n.retireTURNServer(result.serverURL)
+			rebind = true
+		}
+	}
+	return rebind
+}
+
+func (n *Node) retireTURNServer(serverURL string) {
+	for _, ma := range n.turnState.relayAddrsForServer(serverURL) {
+		n.CloseListenAddrs(ma)
+	}
+	n.turnState.retireServer(serverURL)
 }
 
 // collectPeerAddresses gathers public endpoint IPs for every known peer, not
