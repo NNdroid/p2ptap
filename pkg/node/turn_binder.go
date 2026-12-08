@@ -586,8 +586,7 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 		defer n.wg.Done()
 		defer close(done)
 		defer func() {
-			n.closeTURNRelayListeners()
-			n.turnState.closeAll()
+			n.closeTURNResources()
 			log.Debug("TURN binder stopped")
 		}()
 
@@ -661,16 +660,14 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 	if len(servers) == 0 {
 		// Hot reload may remove TURN configuration after a previous
 		// allocation. Do not leave its listener, client, or relay socket alive.
-		n.closeTURNRelayListeners()
-		n.turnState.closeAll()
+		n.closeTURNResources()
 		return nil
 	}
 
 	usable, dropped := usableTURNServers(servers)
 	warnUnusableTURNServers(dropped)
 	if len(usable) == 0 {
-		n.closeTURNRelayListeners()
-		n.turnState.closeAll()
+		n.closeTURNResources()
 		return nil
 	}
 
@@ -768,6 +765,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 				keepConnKeys[addr.String()] = true
 			}
 		}
+		staleListeners := make([]multiaddr.Multiaddr, 0)
 		for _, ma := range oldAddrs {
 			if newSet[ma.String()] {
 				continue
@@ -782,7 +780,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 					continue
 				}
 			}
-			n.CloseListenAddrs(ma)
+			staleListeners = append(staleListeners, ma)
 		}
 
 		// Keep clients for every still-configured server, even if a transient
@@ -791,6 +789,9 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// control sockets so RelayConn.Close can send a deallocation request.
 		n.turnState.removeRelayConnsNotIn(keepConnKeys)
 		n.turnState.removeClientsNotIn(configuredServers)
+		for _, ma := range staleListeners {
+			n.CloseListenAddrs(ma)
+		}
 
 		log.Info("TURN relay addresses UPDATED: %v", newAddrs)
 		n.turnState.setRelayAddrs(newAddrs)
@@ -808,6 +809,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// removed from configuration while preserving still-configured relays.
 		retainedAddrs := make([]multiaddr.Multiaddr, 0, len(prevAddrs))
 		keepConnKeys := make(map[string]bool, len(prevAddrs))
+		staleListeners := make([]multiaddr.Multiaddr, 0)
 		for _, ma := range prevAddrs {
 			addr, addrErr := manet.ToNetAddr(ma)
 			if addrErr == nil {
@@ -818,12 +820,15 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 					continue
 				}
 			}
-			n.CloseListenAddrs(ma)
+			staleListeners = append(staleListeners, ma)
 		}
 		// Close obsolete relay allocations before their owning clients and
 		// control sockets so RelayConn.Close can send a deallocation request.
 		n.turnState.removeRelayConnsNotIn(keepConnKeys)
 		n.turnState.removeClientsNotIn(configuredServers)
+		for _, ma := range staleListeners {
+			n.CloseListenAddrs(ma)
+		}
 		n.turnState.setRelayAddrs(retainedAddrs)
 		if len(retainedAddrs) > 0 {
 			log.Warn("TURN bind cycle produced no results — keeping %d configured relay address(es)", len(retainedAddrs))
@@ -1001,7 +1006,8 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 	// If this allocation reuses the previous relayed endpoint, detach its
 	// listener before replacing the PacketConn stored behind that endpoint.
 	// Otherwise libp2p could retain a listener bound to the old closed socket.
-	if _, exists := n.turnState.getRelayConn(relayAddrStr); exists {
+	if oldRelay, exists := n.turnState.getRelayConn(relayAddrStr); exists {
+		_ = oldRelay.Close()
 		n.CloseListenAddrs(ma)
 	}
 
@@ -1055,10 +1061,11 @@ func (n *Node) refreshTURNPermissions() bool {
 }
 
 func (n *Node) retireTURNServer(serverURL string) {
-	for _, ma := range n.turnState.relayAddrsForServer(serverURL) {
+	addrs := n.turnState.relayAddrsForServer(serverURL)
+	n.turnState.retireServer(serverURL)
+	for _, ma := range addrs {
 		n.CloseListenAddrs(ma)
 	}
-	n.turnState.retireServer(serverURL)
 }
 
 // collectPeerAddresses gathers public endpoint IPs for every known peer, not
@@ -1119,6 +1126,21 @@ func (n *Node) closeTURNRelayListeners() {
 		n.CloseListenAddrs(ma)
 	}
 	n.turnState.setRelayAddrs(nil)
+}
+
+// closeTURNResources deallocates relay sockets before unregistering their
+// listeners. RelayConn.Close sends Refresh(LIFETIME=0) using the live client.
+func (n *Node) closeTURNResources() {
+	if n == nil {
+		return
+	}
+	addrs := n.turnState.getRelayAddrs()
+	n.turnState.closeAll()
+	if n.Host != nil {
+		for _, ma := range addrs {
+			n.CloseListenAddrs(ma)
+		}
+	}
 }
 
 // extractIPFromMultiaddr extracts a net.Addr from a multiaddr.
