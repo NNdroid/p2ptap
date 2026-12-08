@@ -239,6 +239,13 @@ func (n *Node) stunStateOrGlobal() *nodeSTUNState {
 	}
 	return nil
 }
+func (n *Node) stunFailedCyclesCounter() *atomic.Int64 {
+	if state := n.stunStateOrGlobal(); state != nil {
+		return &state.failedCycles
+	}
+	return &stunFailedCycles
+}
+
 func (n *Node) stunNATType() int32 {
 	if s := n.stunStateOrGlobal(); s != nil { return s.getNATType() }
 	return getNATType()
@@ -472,11 +479,11 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 	// the operator can tell transient from permanent, and reset on recovery.
 	attempted := udpSuccesses + udpFailures + tcpSuccesses + tcpFailures
 	if udpSuccesses == 0 && tcpSuccesses == 0 && attempted > 0 {
-		wipeouts := n.stunStateOrGlobal().failedCycles.Add(1)
+		wipeouts := n.stunFailedCyclesCounter().Add(1)
 		log.Warn("STUN wipeout (cycle %d in a row): 0/%d UDP and 0/%d TCP servers answered — no server-reflexive address, NAT type is %s",
 			wipeouts, udpSuccesses+udpFailures, tcpSuccesses+tcpFailures, natTypeName(n.stunNATType()))
 	} else if udpSuccesses > 0 || tcpSuccesses > 0 {
-		n.stunStateOrGlobal().failedCycles.Store(0)
+		n.stunFailedCyclesCounter().Store(0)
 	}
 
 	// Merge and store UDP addresses
