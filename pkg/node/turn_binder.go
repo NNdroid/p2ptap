@@ -841,12 +841,17 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 // UDP socket per attempt, every relay-upgrade interval. WebRTC ICE is worse off
 // with them (see IceTURNConfig), so they have to be dropped there too.
 func usableTURNServers(servers []string) (usable []string, dropped []string) {
+	seen := make(map[string]bool, len(servers))
 	for _, s := range servers {
-		if hasTURNCredentials(s) {
-			usable = append(usable, s)
+		if !hasTURNCredentials(s) {
+			dropped = append(dropped, s)
 			continue
 		}
-		dropped = append(dropped, s)
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		usable = append(usable, s)
 	}
 	return usable, dropped
 }
@@ -958,16 +963,18 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 	}
 
 	if relayIP == "" || relayPort == "" {
+		_ = relay.Close()
 		client.Close()
-		conn.Close()
+		_ = conn.Close()
 		return nil, fmt.Errorf("failed to extract relay IP:port from %s", relayAddrStr)
 	}
 
 	// Build multiaddr with correct IP family prefix and /quic-v1 suffix
 	udpRelay, ok := relayAddr.(*net.UDPAddr)
 	if !ok {
+		_ = relay.Close()
 		client.Close()
-		conn.Close()
+		_ = conn.Close()
 		return nil, fmt.Errorf("unexpected relay address type %T (expected *net.UDPAddr)", relayAddr)
 	}
 	ipPrefix := "/ip4/"
@@ -976,8 +983,9 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 	}
 	ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("%s%s/udp/%s/quic-v1", ipPrefix, relayIP, relayPort))
 	if err != nil {
+		_ = relay.Close()
 		client.Close()
-		conn.Close()
+		_ = conn.Close()
 		return nil, fmt.Errorf("build multiaddr: %w", err)
 	}
 
