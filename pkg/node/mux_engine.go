@@ -55,8 +55,11 @@ type muxEngine struct {
 	// bounded FIFO queue. Handlers are self-contained (own recover, own
 	// inflight decrement) and never write to the stream, so they are safe to
 	// run on pooled workers.
-	dataJobs     chan muxDataJob
-	dataPoolOnce sync.Once
+	dataJobs       chan muxDataJob
+	dataPoolOnce   sync.Once
+	dataPoolMu     sync.Mutex
+	dataPoolClosed bool
+	dataPoolWG     sync.WaitGroup
 }
 
 // muxDataFrameWorkerCount sizes the data-frame pool. The pipeline is mostly
