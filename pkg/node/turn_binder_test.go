@@ -165,3 +165,40 @@ func TestNodeTURNStateIsIsolated(t *testing.T) {
 	}
 	b.closeAll()
 }
+
+
+func TestNodeTURNStateDoesNotRetireClientDuringUse(t *testing.T) {
+	state := newNodeTURNState()
+	conn := &turnStateTestPacketConn{}
+	state.addClient("turn:relay.example:3478", nil, conn)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	used := make(chan struct{})
+	go func() {
+		state.forEachClient(func(_ string, _ *turn.Client) {
+			close(entered)
+			<-release
+		})
+		close(used)
+	}()
+	<-entered
+
+	removed := make(chan struct{})
+	go func() {
+		state.removeClientsNotIn(nil)
+		close(removed)
+	}()
+	select {
+	case <-removed:
+		t.Fatal("TURN client resource was retired while a caller still held it")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(release)
+	<-used
+	<-removed
+	if !conn.closed.Load() {
+		t.Fatal("retired TURN control socket was not closed after its user released the read lock")
+	}
+}
