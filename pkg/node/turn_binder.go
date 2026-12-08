@@ -708,8 +708,8 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 				return
 			}
 			// A partial/stale allocation must be retired as a unit before a
-				// replacement is created, otherwise its relay conn could outlive
-				// the control client that owns it.
+			// replacement is created, otherwise its relay conn could outlive
+			// the control client that owns it.
 			n.retireTURNServer(server)
 			log.Debug("TURN allocating from %s", server)
 
