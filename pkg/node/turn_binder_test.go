@@ -141,8 +141,8 @@ func TestNodeTURNStateIsIsolated(t *testing.T) {
 	keyA, keyB := "198.51.100.10:50000", "198.51.100.11:50001"
 
 	a.setRelayAddrs([]multiaddr.Multiaddr{addr})
-	a.addRelayConn(keyA, connA)
-	b.addRelayConn(keyB, connB)
+	a.addRelayConn(keyA, "turn:relay-a.example:3478", connA)
+	b.addRelayConn(keyB, "turn:relay-b.example:3478", connB)
 
 	if got := b.getRelayAddrs(); len(got) != 0 {
 		t.Fatalf("node B inherited node A relay addresses: %v", got)
