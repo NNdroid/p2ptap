@@ -860,18 +860,21 @@ func TestMuxEngineSendRecvTimeoutEvictsUnsharedStream(t *testing.T) {
 	eng.mu.Unlock()
 	go eng.handleStream(st, target)
 
-	readRequest := make(chan struct{})
+	readRequest := make(chan error, 1)
 	go func() {
 		buf := make([]byte, maxFrameLen+mux.HeaderLen)
-		_, _, _, _, _ = mux.ReadFrame(pipeB, buf)
-		close(readRequest)
+		_, _, _, _, err := mux.ReadFrame(pipeB, buf)
+		readRequest <- err
 	}()
 	_, err := eng.SendRecv(target, mux.TagEcho, []byte("no-reply"), 75*time.Millisecond)
 	if err == nil {
 		t.Fatal("unanswered request unexpectedly succeeded")
 	}
 	select {
-	case <-readRequest:
+	case readErr := <-readRequest:
+		if readErr != nil {
+			t.Fatalf("peer failed to receive the request: %v", readErr)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("peer did not receive the request")
 	}
