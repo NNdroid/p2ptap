@@ -76,8 +76,9 @@ type PeerMeta struct {
 
 type Node struct {
 	Host   host.Host
-	DHT    *dht.IpfsDHT
-	Config *config.Config
+ 	DHT       *dht.IpfsDHT
+	Config    *config.Config
+	stunState *nodeSTUNState
 	// configPtr is the atomically-swappable configuration snapshot that the
 	// data plane reads through n.config(). Hot-reload publishes a fresh
 	// *config.Config here; the exported Config field stays on the immutable
@@ -1575,6 +1576,9 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// derived from, so the first data-plane frame takes the cached path.
 	advertisedNetsSlot := new(atomic.Pointer[advertisedNetsCache])
 	advertisedNetsSlot.Store(&advertisedNetsCache{cfg: cfg, nets: parseAdvertisedSubnets(cfg.AdvertisedSubnets)})
+	// The STUN binder starts after Host construction, but the AddrsFactory is
+	// invoked during libp2p.New. Capture the same per-node state in both paths.
+	stunState := newNodeSTUNState()
 
 	opts := []libp2p.Option{
 		libp2p.Muxer("/yamux/1.0.0", &yamuxOpt),
@@ -1624,12 +1628,12 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 			filtered := filterAdvertisedAddrs(addrs, cfg.TapIP, cfg.TapIPv6, cfg.WebUI.ListenIP, cfg.WebUI.ListenIPv6)
 			// rebind each STUN-observed public IP onto our own listener ports —
 			// the port STUN reports belongs to a closed probe socket.
-			stunAddrs := reflexiveUDPAddrs(getSTUNReflexiveAddrs(), addrs)
+			stunAddrs := reflexiveUDPAddrs(stunState.getUDPAddrs(), addrs)
 			if len(stunAddrs) > 0 {
 				log.Debug("AddrFactory: injecting %d STUN server-reflexive addr(s): %v", len(stunAddrs), stunAddrs)
 				filtered = append(filtered, stunAddrs...)
 			}
-			tcpStunAddrs := getTCPStunReflexiveAddrs()
+			tcpStunAddrs := stunState.getTCPAddrs()
 			if len(tcpStunAddrs) > 0 {
 				log.Debug("AddrFactory: injecting %d TCP STUN server-reflexive addr(s): %v", len(tcpStunAddrs), tcpStunAddrs)
 				filtered = append(filtered, tcpStunAddrs...)
@@ -2143,6 +2147,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 
 	node := &Node{
 		Host:                 h,
+		stunState:            stunState,
 		DHT:                  kdht,
 		Config:               cfg,
 		configPtr:            cfgSnapshot,
