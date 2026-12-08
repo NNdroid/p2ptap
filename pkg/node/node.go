@@ -249,6 +249,9 @@ type Node struct {
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	wg                   sync.WaitGroup
+	// dhtBootstrapOnce defers routing-table bootstrap until a configured
+	// bootstrap/static peer is actually connected.
+	dhtBootstrapOnce sync.Once
 	// closeOnce makes Close idempotent; it can be invoked from the signal
 	// handler, the tray UI and the web shutdown endpoint concurrently.
 	closeOnce sync.Once
@@ -2073,23 +2076,28 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		)
 	}
 
-	// Initialize Kademlia DHT for Peer discovery
-	kdht, err := dht.New(h)
+	// Initialize Kademlia DHT with the configured bootstrap peers, but defer
+	// Bootstrap() until Start has connected at least one discovery peer. Running
+	// the retry loop during construction only waits on an empty routing table.
+	bootstrapInfos := make([]peer.AddrInfo, 0, len(cfg.BootstrapPeers))
+	for _, raw := range cfg.BootstrapPeers {
+		ma, parseErr := multiaddr.NewMultiaddr(raw)
+		if parseErr != nil {
+			continue
+		}
+		info, parseErr := peer.AddrInfoFromP2pAddr(ma)
+		if parseErr == nil {
+			bootstrapInfos = append(bootstrapInfos, *info)
+		}
+	}
+	var kdht *dht.IpfsDHT
+	if len(bootstrapInfos) > 0 {
+		kdht, err = dht.New(h, dht.BootstrapPeers(bootstrapInfos...))
+	} else {
+		kdht, err = dht.New(h)
+	}
 	if err != nil {
 		log.Warn("DHT init error: %v", err)
-	} else {
-		// Retry bootstrap with exponential backoff: the first attempt often fails
-		// because bootstrap peers haven't been connected yet (DialRanker needs time).
-		// libp2p's Bootstrap() returns an error if it can't reach any bootstrap peer,
-		// but subsequent attempts succeed once connections are established.
-		bootstrapCtx, bootstrapCancel := context.WithTimeout(ctx, 30*time.Second)
-		defer bootstrapCancel()
-		bootstrapErr := retryBootstrap(bootstrapCtx, kdht)
-		if bootstrapErr != nil {
-			log.Warn("DHT bootstrap failed after retries: %v (discovery will still work via mDNS/static peers)", bootstrapErr)
-		} else {
-			log.Info("DHT bootstrapped successfully")
-		}
 	}
 
 	// Initialize mDNS LAN Auto-Discovery if enabled
@@ -3319,6 +3327,14 @@ func (n *Node) Start() {
 			n.Host.Peerstore().AddAddrs(info.ID, info.Addrs, peerstore.PermanentAddrTTL)
 			go n.connectWithRetry(*info, "static", 5*time.Second, 10)
 		}
+	}
+
+	// Bootstrap the DHT only after one configured discovery peer is live.
+	if n.DHT != nil {
+		n.dhtBootstrapOnce.Do(func() {
+			n.wg.Add(1)
+			go n.bootstrapDHTAfterConfiguredPeer()
+		})
 	}
 
 	// Start TAP Read Pipeline Goroutine
