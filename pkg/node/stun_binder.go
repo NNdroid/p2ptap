@@ -223,6 +223,7 @@ func (n *Node) startSTUNBinder(ctx context.Context) {
 		defer cancel()
 
 		log.Info("STUN binder: performing initial bind")
+		prevUDP, prevTCP, prevNAT := n.stunUDPAddrs(), n.stunTCPAddrs(), n.stunNATType()
 		if err := n.stunBindOnce(bindCtx); err != nil {
 			// A failed FIRST bind means the node has no server-reflexive address at
 			// all, so hole punching and relay selection are both degraded for
@@ -230,6 +231,7 @@ func (n *Node) startSTUNBinder(ctx context.Context) {
 			// node itself, so it must reach an operator at LogLevel "info".
 			log.Warn("STUN initial bind failed (NAT type stays %s): %v", natTypeName(n.stunNATType()), err)
 		}
+		n.publishSTUNAddressChanges(prevUDP, prevTCP, prevNAT)
 
 		// Adaptive rebind: track consecutive stable cycles to decide interval.
 		stableCycles := 0
@@ -316,20 +318,23 @@ func adaptiveRebindInterval(stableCycles int) time.Duration {
 
 // stunBindOnceChecked runs a STUN bind cycle and reports whether addresses changed.
 func (n *Node) stunBindOnceChecked(ctx context.Context) bool {
-	prevUDP := n.stunUDPAddrs()
-	prevTCP := n.stunTCPAddrs()
-
+	prevUDP, prevTCP, prevNAT := n.stunUDPAddrs(), n.stunTCPAddrs(), n.stunNATType()
 	if err := n.stunBindOnce(ctx); err != nil {
 		log.Debug("STUN binder periodic bind failed: %v", err)
 		return false
 	}
+	return n.publishSTUNAddressChanges(prevUDP, prevTCP, prevNAT)
+}
 
-	// Compare before/after to detect changes.
-	newUDP := n.stunUDPAddrs()
-	newTCP := n.stunTCPAddrs()
-	changed := !equalAddrs(prevUDP, newUDP) || !equalAddrs(prevTCP, newTCP)
+// publishSTUNAddressChanges republishes the current dialable endpoint set
+// through peek-map whenever the per-Node STUN observations or NAT verdict
+// change. AddrsFactory reads the same Node-owned state dynamically.
+func (n *Node) publishSTUNAddressChanges(prevUDP, prevTCP []multiaddr.Multiaddr, prevNAT int32) bool {
+	changed := !equalAddrs(prevUDP, n.stunUDPAddrs()) ||
+		!equalAddrs(prevTCP, n.stunTCPAddrs()) || prevNAT != n.stunNATType()
 	if changed {
-		log.Info("STUN addresses changed — rebind interval will shrink to 30s")
+		log.Info("STUN endpoint state changed — republishing peer addresses")
+		go n.publishPeekMapSelf()
 	}
 	return changed
 }
