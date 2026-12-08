@@ -711,15 +711,13 @@ func (n *Node) collectPeerAddresses() []net.Addr {
 			if addr == nil {
 				continue
 			}
-			var ip net.IP
-			switch a := addr.(type) {
-			case *net.UDPAddr:
-				ip = a.IP
-			case *net.TCPAddr:
-				ip = a.IP
-			default:
+			// The QUIC relay data plane is UDP; TCP endpoints cannot be
+			// used to authorize an inbound TURN/QUIC packet.
+			udpAddr, ok := addr.(*net.UDPAddr)
+			if !ok {
 				continue
 			}
+			ip := udpAddr.IP
 			// TURN permissions are IP-scoped. Avoid wasting permission
 			// transactions on loopback, link-local and private LAN endpoints;
 			// the peer's public/reflexive endpoint is the useful candidate.
