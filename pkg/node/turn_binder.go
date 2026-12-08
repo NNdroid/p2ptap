@@ -61,6 +61,30 @@ func (s *nodeTURNState) getRelayAddrs() []multiaddr.Multiaddr {
 	return append([]multiaddr.Multiaddr(nil), (*p)...)
 }
 
+// turnRelayAddrKey extracts the UDP endpoint from a relay multiaddr. TURN
+// relay addresses commonly append /quic-v1; manet.ToNetAddr rejects that
+// transport suffix even though the underlying IP/UDP endpoint is valid.
+func turnRelayAddrKey(ma multiaddr.Multiaddr) (string, bool) {
+	if ma == nil {
+		return "", false
+	}
+	ip, err := ma.ValueForProtocol(multiaddr.P_IP4)
+	if err != nil {
+		ip, err = ma.ValueForProtocol(multiaddr.P_IP6)
+	}
+	if err != nil {
+		return "", false
+	}
+	port, err := ma.ValueForProtocol(multiaddr.P_UDP)
+	if err != nil {
+		return "", false
+	}
+	if _, err := strconv.Atoi(port); err != nil {
+		return "", false
+	}
+	return net.JoinHostPort(ip, port), true
+}
+
 func (s *nodeTURNState) addClient(key string, client *turn.Client, conn net.PacketConn) {
 	if s == nil {
 		if client != nil { client.Close() }
@@ -134,11 +158,11 @@ func (s *nodeTURNState) relayAddrsForServer(serverURL string) []multiaddr.Multia
 		return nil
 	}
 	for _, ma := range *p {
-		addr, err := manet.ToNetAddr(ma)
-		if err != nil {
+		key, ok := turnRelayAddrKey(ma)
+		if !ok {
 			continue
 		}
-		if s.relayOwners[addr.String()] == serverURL {
+		if s.relayOwners[key] == serverURL {
 			out = append(out, ma)
 		}
 	}
@@ -176,8 +200,8 @@ func (s *nodeTURNState) retireServer(serverURL string) {
 	if p := s.relayAddrs.Load(); p != nil {
 		kept := make([]multiaddr.Multiaddr, 0, len(*p))
 		for _, ma := range *p {
-			addr, err := manet.ToNetAddr(ma)
-			if err == nil && removed[addr.String()] {
+			key, ok := turnRelayAddrKey(ma)
+			if ok && removed[key] {
 				continue
 			}
 			kept = append(kept, ma)
