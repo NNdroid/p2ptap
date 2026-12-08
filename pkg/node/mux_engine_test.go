@@ -843,3 +843,48 @@ func TestMuxEngineSendRecvDoesNotHoldPeerLockWhileAwaitingResponse(t *testing.T)
 		t.Fatal("Echo request did not finish")
 	}
 }
+
+
+// TestMuxEngineSendRecvTimeoutEvictsUnsharedStream verifies that a stream which
+// stops answering requests is not retained in the per-peer cache indefinitely.
+func TestMuxEngineSendRecvTimeoutEvictsUnsharedStream(t *testing.T) {
+	target := peer.ID("timeout-peer")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	pipeA, pipeB := net.Pipe()
+	defer pipeB.Close()
+	st := &netStream{conn: pipeA, id: "timeout", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: ctx})
+	eng.mu.Lock()
+	eng.streams[target] = st
+	eng.mu.Unlock()
+	go eng.handleStream(st, target)
+
+	readRequest := make(chan struct{})
+	go func() {
+		buf := make([]byte, maxFrameLen+mux.HeaderLen)
+		_, _, _, _, _ = mux.ReadFrame(pipeB, buf)
+		close(readRequest)
+	}()
+	_, err := eng.SendRecv(target, mux.TagEcho, []byte("no-reply"), 75*time.Millisecond)
+	if err == nil {
+		t.Fatal("unanswered request unexpectedly succeeded")
+	}
+	select {
+	case <-readRequest:
+	case <-time.After(time.Second):
+		t.Fatal("peer did not receive the request")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		eng.mu.Lock()
+		_, exists := eng.streams[target]
+		eng.mu.Unlock()
+		if !exists {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("timed-out unshared mux stream remained in the cache")
+}
