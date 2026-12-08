@@ -68,13 +68,18 @@ func (s *nodeTURNState) addClient(key string, client *turn.Client, conn net.Pack
 	if oldConn != nil && oldConn != conn { _ = oldConn.Close() }
 }
 
-func (s *nodeTURNState) clientsSnapshot() map[string]*turn.Client {
-	out := make(map[string]*turn.Client)
-	if s == nil { return out }
+// forEachClient holds a read lock while the caller uses each client. This
+// prevents allocation replacement, pruning, or shutdown from closing a TURN
+// client while CreatePermission is in flight.
+func (s *nodeTURNState) forEachClient(fn func(string, *turn.Client)) {
+	if s == nil || fn == nil {
+		return
+	}
 	s.mu.RLock()
-	for k, v := range s.clients { out[k] = v }
-	s.mu.RUnlock()
-	return out
+	defer s.mu.RUnlock()
+	for key, client := range s.clients {
+		fn(key, client)
+	}
 }
 
 func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
@@ -800,16 +805,17 @@ func (n *Node) refreshTURNPermissions() {
 
 	log.Debug("TURN permissions: creating permissions for %d peer address(es)", len(addrs))
 
-	clients := n.turnState.clientsSnapshot()
-
-	for serverURL, client := range clients {
+	n.turnState.forEachClient(func(serverURL string, client *turn.Client) {
+		if client == nil {
+			return
+		}
 		log.Debug("TURN permissions: refreshing for server %s", serverURL)
 		if err := client.CreatePermission(addrs...); err != nil {
 			log.Warn("TURN permission refresh failed for %s: %v", serverURL, err)
 		} else {
 			log.Debug("TURN permissions: success for %s (%d addresses)", serverURL, len(addrs))
 		}
-	}
+	})
 }
 
 // collectPeerAddresses gathers public endpoint IPs for every known peer, not
