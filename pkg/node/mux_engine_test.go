@@ -744,6 +744,18 @@ func TestMuxEngineInboundRequestNotStored(t *testing.T) {
 }
 
 
+type logicalTestStream struct {
+	network.Stream
+	conn network.Conn
+}
+func (s *logicalTestStream) Conn() network.Conn { return s.conn }
+
+type logicalTestConn struct {
+	network.Conn
+	remote peer.ID
+}
+func (c *logicalTestConn) RemotePeer() peer.ID { return c.remote }
+
 // TestMuxEngineDropConnStreamsNilRemoteMultiaddr verifies that a logical
 // stream without a physical remote multiaddr is not dereferenced or removed
 // when an unrelated connection disconnects.
@@ -751,7 +763,8 @@ func TestMuxEngineDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
 	target := peer.ID("boot-relay-peer")
 	pipeA, _ := net.Pipe()
 	defer pipeA.Close()
-	st := &netStream{conn: pipeA, id: "logical", protoID: mux.ControlProtocolID}
+	base := &netStream{conn: pipeA, id: "logical", protoID: mux.ControlProtocolID}
+	st := &logicalTestStream{Stream: base, conn: &logicalTestConn{Conn: &netConn{}, remote: target}}
 	eng := newMuxEngine(&Node{ctx: context.Background()})
 	eng.mu.Lock()
 	eng.streams[target] = st
