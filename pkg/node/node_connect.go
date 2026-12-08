@@ -290,6 +290,16 @@ func (n *Node) relayOnlyDirectUpgradeLoop() {
 			flapWindow := resolveRelayUpgradeFlapWindow(cfg.RelayUpgradeFlapWindow)
 			relayOnly := n.relayUpgradeCandidates(time.Now(), flapWindow)
 
+			// WebRTC signaling has its own per-peer in-flight guard and 60s
+			// failure backoff. Run it independently of the direct-dial backoff:
+			// a peer whose ordinary direct dial reached the 30m cap must not also
+			// lose ICE retries for those same 30 minutes.
+			for _, pid := range n.relayOnlyPeerIDs() {
+				if pid != n.Host.ID() && !n.isBootstrapPeer(pid) && !n.isDirectlyConnected(pid) {
+					n.maybeWebRTCSignalUpgrade(pid)
+				}
+			}
+
 			// Parallel upgrades with a bounded semaphore: each attemptDirectUpgrade
 			// can take ~23s (8s DHT + 15s dial), so a serial loop of N peers can
 			// exceed the 30s tick interval. Cap at 4 concurrent to avoid dial storms.
@@ -1821,7 +1831,23 @@ func (n *Node) filterRecentlyFailedAddrs(pid peer.ID, addrs []multiaddr.Multiadd
 		}
 		out = append(out, a)
 	}
-	if len(out) == 0 {
+	// Circuit addresses are not a substitute for direct candidates: a
+	// relay-only remainder would make the next ForceDirectDial attempt fail
+	// immediately and keep every recently-failed direct endpoint suppressed
+	// until the five-minute TTL expires. If all direct candidates were filtered,
+	// restore the original set so the caller can race them again alongside relay.
+	directIn, directOut := 0, 0
+	for _, a := range addrs {
+		if a != nil && !maddrutil.IsCircuitRelay(a) {
+			directIn++
+		}
+	}
+	for _, a := range out {
+		if a != nil && !maddrutil.IsCircuitRelay(a) {
+			directOut++
+		}
+	}
+	if directIn > 0 && directOut == 0 {
 		return addrs
 	}
 	return out
