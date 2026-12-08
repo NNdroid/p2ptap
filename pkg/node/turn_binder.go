@@ -793,8 +793,8 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// would turn a transient control-plane outage into a data-plane outage.
 		keepConnKeys := make(map[string]bool, len(discovered)+len(oldAddrs))
 		for _, ma := range newAddrs {
-			if addr, err := manet.ToNetAddr(ma); err == nil {
-				keepConnKeys[addr.String()] = true
+			if key, ok := turnRelayAddrKey(ma); ok {
+				keepConnKeys[key] = true
 			}
 		}
 		staleListeners := make([]multiaddr.Multiaddr, 0)
@@ -802,13 +802,12 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 			if newSet[ma.String()] {
 				continue
 			}
-			addr, err := manet.ToNetAddr(ma)
-			if err == nil {
-				owner, owned := n.turnState.relayOwner(addr.String())
+			if key, ok := turnRelayAddrKey(ma); ok {
+				owner, owned := n.turnState.relayOwner(key)
 				if owned && configuredServers[owner] && !successfulServers[owner] {
 					newAddrs = append(newAddrs, ma)
 					newSet[ma.String()] = true
-					keepConnKeys[addr.String()] = true
+					keepConnKeys[key] = true
 					continue
 				}
 			}
@@ -843,12 +842,11 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		keepConnKeys := make(map[string]bool, len(prevAddrs))
 		staleListeners := make([]multiaddr.Multiaddr, 0)
 		for _, ma := range prevAddrs {
-			addr, addrErr := manet.ToNetAddr(ma)
-			if addrErr == nil {
-				owner, owned := n.turnState.relayOwner(addr.String())
+			if key, ok := turnRelayAddrKey(ma); ok {
+				owner, owned := n.turnState.relayOwner(key)
 				if owned && configuredServers[owner] {
 					retainedAddrs = append(retainedAddrs, ma)
-					keepConnKeys[addr.String()] = true
+					keepConnKeys[key] = true
 					continue
 				}
 			}
