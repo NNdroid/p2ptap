@@ -184,34 +184,33 @@ func detectDefaultRouteInterface() (uint32, string, error) {
 		return 0, "", fmt.Errorf("GetAdaptersAddresses: %w", err)
 	}
 	v4Default := netip.MustParsePrefix("0.0.0.0/0")
-	var bestLUID winipcfg.LUID
-	var bestMetric uint32
+	var bestIndex uint32
+	var bestName string
+	var bestMetric uint64
 	found := false
 	for _, r := range routes {
 		if r.DestinationPrefix.Prefix() != v4Default {
 			continue
 		}
-		// Skip routes whose interface is the TAP tunnel.
-		ifname := luidToFriendlyName(r.InterfaceLUID)
-		if ifname != "" && isVirtualInterface(ifname) {
-			continue
-		}
-		if !found || r.Metric < bestMetric {
-			found = true
-			bestLUID = r.InterfaceLUID
-			bestMetric = r.Metric
+		for _, a := range adapters {
+			if a.LUID != r.InterfaceLUID || a.OperStatus != winipcfg.IfOperStatusUp ||
+				(a.IfType != windows.IF_TYPE_ETHERNET_CSMACD && a.IfType != windows.IF_TYPE_IEEE80211) ||
+				isVirtualInterface(a.FriendlyName()) || isVirtualInterface(a.Description()) {
+				continue
+			}
+			// Windows route selection uses the sum of route and interface
+			// metrics, not the route metric in isolation.
+			metric := uint64(r.Metric) + uint64(a.Ipv4Metric)
+			if !found || metric < bestMetric {
+				found, bestMetric = true, metric
+				bestIndex, bestName = uint32(a.IfIndex), a.FriendlyName()
+			}
 		}
 	}
 	if !found {
-		return 0, "", net.InvalidAddrError("no non-TAP 0.0.0.0/0 default route found")
+		return 0, "", net.InvalidAddrError("no active physical IPv4 0.0.0.0/0 default route found")
 	}
-	// Resolve the LUID to its interface index for IP_UNICAST_IF binding.
-	for _, a := range adapters {
-		if a.LUID == bestLUID {
-			return uint32(a.IfIndex), a.FriendlyName(), nil
-		}
-	}
-	return 0, "", net.InvalidAddrError("resolved default-route LUID has no matching adapter")
+	return bestIndex, bestName, nil
 }
 
 // luidToFriendlyName returns the friendly name for a LUID (best-effort).

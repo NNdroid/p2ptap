@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"sort"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -24,27 +25,22 @@ func detectDefaultRouteInterface() (uint32, string, error) {
 	}
 	defer f.Close()
 
+	var routes []string
 	sc := bufio.NewScanner(f)
-	// Skip header line.
-	if sc.Scan() {
-	}
 	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 4 {
+		routes = append(routes, sc.Text())
+	}
+	if err := sc.Err(); err != nil {
+		return 0, "", fmt.Errorf("scan /proc/net/route: %w", err)
+	}
+	for _, route := range parseIPv4DefaultRoutes(routes) {
+		iface, err := net.InterfaceByName(route.name)
+		if err != nil || iface.Flags&net.FlagUp == 0 {
 			continue
 		}
-		ifaceName := fields[0]
-		dst := fields[1]
-		mask := fields[2]
-		if dst == "00000000" && mask == "00000000" {
-			iface, err := net.InterfaceByName(ifaceName)
-			if err != nil {
-				continue
-			}
-			return uint32(iface.Index), ifaceName, nil
-		}
+		return uint32(iface.Index), route.name, nil
 	}
-	return 0, "", net.InvalidAddrError("no IPv4 default route found")
+	return 0, "", net.InvalidAddrError("no active physical IPv4 default route found")
 }
 
 func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
@@ -118,4 +114,34 @@ func detectDefaultRouteInterface6() (uint32, string, error) {
 		return 0, "", err
 	}
 	return uint32(iface.Index), bestName, nil
+}
+
+
+type ipv4DefaultRoute struct {
+	name string
+	metric uint64
+}
+
+// parseIPv4DefaultRoutes parses /proc/net/route rows and orders usable physical
+// default routes by metric. The kernel route flags' RTF_UP bit is required;
+// fields are: Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+func parseIPv4DefaultRoutes(lines []string) []ipv4DefaultRoute {
+	var routes []ipv4DefaultRoute
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) < 8 || fields[1] != "00000000" || fields[7] != "00000000" {
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[3], 16, 32)
+		if err != nil || flags&1 == 0 {
+			continue
+		}
+		metric, err := strconv.ParseUint(fields[6], 10, 64)
+		if err != nil || isVirtualInterface(fields[0]) {
+			continue
+		}
+		routes = append(routes, ipv4DefaultRoute{name: fields[0], metric: metric})
+	}
+	sort.SliceStable(routes, func(i, j int) bool { return routes[i].metric < routes[j].metric })
+	return routes
 }
