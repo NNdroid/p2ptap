@@ -34,14 +34,14 @@ func detectDefaultRouteInterface() (uint32, string, error) {
 }
 
 func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
-	ifIndex, _, err := GetDefaultEgressInterface()
-	if err != nil || ifIndex == 0 {
-		if wanIfName != "" && wanIfName != "auto" {
-			iface, errIf := net.InterfaceByName(wanIfName)
-			if errIf == nil {
-				ifIndex = uint32(iface.Index)
-			}
+	var ifIndex uint32
+	if wanIfName != "" && wanIfName != "auto" {
+		if iface, err := net.InterfaceByName(wanIfName); err == nil {
+			ifIndex = uint32(iface.Index)
 		}
+	}
+	if ifIndex == 0 {
+		ifIndex, _, _ = GetDefaultEgressInterface()
 	}
 	if ifIndex == 0 {
 		return nil
