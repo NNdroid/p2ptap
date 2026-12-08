@@ -322,7 +322,7 @@ func dialInterfaceForAddress(address string) string {
 		local, ok := conn.LocalAddr().(*net.UDPAddr)
 		_ = conn.Close()
 		if ok && local.IP != nil {
-			if name, found := interfaceNameByIP(local.IP); found {
+			if name, found := interfaceNameByIP(local.IP); found && !isVirtualInterface(name) {
 				return name
 			}
 		}
@@ -376,7 +376,7 @@ func interfaceNameByIP(target net.IP) (string, bool) {
 		return "", false
 	}
 	for _, ifc := range ifaces {
-		if ifc.Flags&net.FlagUp == 0 || isVirtualInterface(ifc.Name) {
+		if ifc.Flags&net.FlagUp == 0 {
 			continue
 		}
 		addrs, err := ifc.Addrs()
