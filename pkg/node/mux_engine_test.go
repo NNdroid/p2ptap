@@ -781,3 +781,65 @@ func TestMuxEngineDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
 		t.Fatal("logical stream was removed")
 	}
 }
+
+
+// TestMuxEngineSendRecvDoesNotHoldPeerLockWhileAwaitingResponse verifies that
+// a stalled request does not block an unrelated request to the same peer.
+func TestMuxEngineSendRecvDoesNotHoldPeerLockWhileAwaitingResponse(t *testing.T) {
+	target := peer.ID("target-peer")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pipeA, pipeB := net.Pipe()
+	defer pipeA.Close()
+	defer pipeB.Close()
+	st := &netStream{conn: pipeA, id: "concurrent", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: ctx})
+	eng.mu.Lock()
+	eng.streams[target] = st
+	eng.mu.Unlock()
+	go eng.handleStream(st, target)
+
+	echoSeen := make(chan struct{})
+	go func() {
+		buf := make([]byte, maxFrameLen+mux.HeaderLen)
+		_, dir, _, _, err := mux.ReadFrame(pipeB, buf)
+		if err != nil || dir != mux.DirRequest {
+			return
+		}
+		close(echoSeen)
+		tag, dir, reqID, payload, err := mux.ReadFrame(pipeB, buf)
+		if err != nil || dir != mux.DirRequest || tag != mux.TagLSA {
+			return
+		}
+		_, _ = mux.WriteFrame(pipeB, tag, mux.DirResponse, reqID, append([]byte("ok:"), payload...))
+	}()
+
+	echoDone := make(chan error, 1)
+	go func() {
+		_, err := eng.SendRecv(target, mux.TagEcho, []byte("slow"), 3*time.Second)
+		echoDone <- err
+	}()
+	select {
+	case <-echoSeen:
+	case <-time.After(time.Second):
+		t.Fatal("Echo request was not written")
+	}
+
+	resp, err := eng.SendRecv(target, mux.TagLSA, []byte("independent"), time.Second)
+	if err != nil {
+		t.Fatalf("LSA request blocked behind outstanding Echo request: %v", err)
+	}
+	if string(resp) != "ok:independent" {
+		t.Fatalf("LSA response = %q, want %q", resp, "ok:independent")
+	}
+	// The Echo request intentionally has no response; its timeout is independent
+	// and must not interfere with the successful LSA exchange above.
+	select {
+	case err := <-echoDone:
+		if err == nil {
+			t.Fatal("unanswered Echo request unexpectedly succeeded")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("Echo request did not finish")
+	}
+}
