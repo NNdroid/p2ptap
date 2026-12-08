@@ -30,6 +30,10 @@ func TestDefaultEgressInterfaceForAddressSelectsFamily(t *testing.T) {
 	if err != nil || index != 6 || name != "eth6" {
 		t.Fatalf("IPv6 egress = (%d, %q, %v), want (6, eth6, nil)", index, name, err)
 	}
+	index, name, err = getDefaultEgressInterfaceForAddress("[fe80::1%eth6]:443")
+	if err != nil || index != 6 || name != "eth6" {
+		t.Fatalf("scoped IPv6 egress = (%d, %q, %v), want (6, eth6, nil)", index, name, err)
+	}
 }
 
 func TestDefaultEgressInterfaceForAddressDoesNotUseIPv4ForIPv6(t *testing.T) {
