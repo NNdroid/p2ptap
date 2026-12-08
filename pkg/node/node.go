@@ -81,7 +81,8 @@ type Node struct {
 	stunState *nodeSTUNState
 	// turnState is allocated before libp2p.New so the QUIC socket hook and
 	// AddrsFactory capture the same per-Node TURN resources.
-	turnState *nodeTURNState
+	turnState      *nodeTURNState
+	turnBinderDone chan struct{}
 	// configPtr is the atomically-swappable configuration snapshot that the
 	// data plane reads through n.config(). Hot-reload publishes a fresh
 	// *config.Config here; the exported Config field stays on the immutable
@@ -4682,6 +4683,17 @@ func (n *Node) Close() error {
 	}
 
 	n.stopRoamWatcher()
+
+	// Let the TURN binder unregister relay listeners and send allocation
+	// deallocations while the libp2p Host and its underlying PacketConns are
+	// still alive. Host.Close would otherwise close those sockets first.
+	if done := n.turnBinderDone; done != nil {
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			log.Warn("TURN binder did not finish resource cleanup within 15s; continuing shutdown")
+		}
+	}
 
 	// Each teardown step is bounded so a blocking Close (notably libp2p's
 	// Host.Close, which can hang on Windows while QUIC connections are still
