@@ -91,14 +91,23 @@ func getPrimaryPhysicalInterface() (index uint32, name string, err error) {
 // it is refreshed on roam by CheckAndUpdatePhysicalGateway calling
 // RefreshDefaultEgressInterface.
 func protectSocketOS(fd uintptr, wanIfName, network, targetAddress string) error {
-	idx, name, err := GetDefaultEgressInterface()
-	if err != nil || idx == 0 {
-		// No usable physical egress: socket-level protection is unavailable.
-		// Do NOT fail the dial — the caller falls through, and the route table
-		// may still capture (and loop) the traffic, but we must not break socket
-		// creation. Warn so the operator knows protection is currently absent.
-		protectLog.Warn("IP_UNICAST_IF socket protect skipped for %s: no default egress interface (%v)", targetAddress, err)
-		return nil
+	var idx uint32
+	name := wanIfName
+	if name != "" && name != "auto" {
+		if iface, err := net.InterfaceByName(name); err == nil {
+			idx = uint32(iface.Index)
+		}
+	}
+	if idx == 0 {
+		var err error
+		idx, name, err = GetDefaultEgressInterface()
+		if err != nil || idx == 0 {
+			// No usable physical egress: socket-level protection is unavailable.
+			// Do NOT fail the dial — the route table may still capture traffic,
+			// but socket creation must not be broken by best-effort protection.
+			protectLog.Warn("IP_UNICAST_IF socket protect skipped for %s: no usable egress interface (%v)", targetAddress, err)
+			return nil
+		}
 	}
 	// Bind both families. The inapplicable option returns WSAEINVAL on a
 	// single-stack socket and is swallowed by bindUnicastIf, so a dual-stack
