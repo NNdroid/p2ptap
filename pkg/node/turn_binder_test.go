@@ -23,6 +23,7 @@ func TestUsableTURNServersSplitsOnCredentials(t *testing.T) {
 		"turn:u2:p2@ok2.example.com:3478",                     // userinfo form: kept
 		"",                                                    // unparseable: dropped
 		"turn:ok3.example.com:3478?username=u3&credential=c3", // kept
+		"turn:ok1.example.com:3478?username=u1&credential=c1", // duplicate: allocate once
 	}
 	usable, dropped := usableTURNServers(servers)
 
