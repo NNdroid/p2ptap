@@ -209,3 +209,50 @@ func TestNodeTURNStateDoesNotRetireClientDuringUse(t *testing.T) {
 		t.Fatal("retired TURN control socket was not closed after its user released the read lock")
 	}
 }
+
+
+func TestNodeTURNStateRefreshFailureThreshold(t *testing.T) {
+	state := newNodeTURNState()
+	refreshErr := errors.New("temporary TURN control failure")
+	for i := 0; i < 2; i++ {
+		if state.recordClientRefresh("turn:relay.example:3478", refreshErr) {
+			t.Fatalf("refresh failure %d retired the allocation too early", i+1)
+		}
+	}
+	if !state.recordClientRefresh("turn:relay.example:3478", refreshErr) {
+		t.Fatal("third consecutive refresh failure did not retire the allocation")
+	}
+	if state.recordClientRefresh("turn:relay.example:3478", nil) {
+		t.Fatal("successful refresh unexpectedly requested retirement")
+	}
+	if state.recordClientRefresh("turn:relay.example:3478", refreshErr) {
+		t.Fatal("successful refresh did not reset the consecutive failure count")
+	}
+}
+
+func TestNodeTURNStateRetireServerClosesOnlyOwnedResources(t *testing.T) {
+	state := newNodeTURNState()
+	controlA := &turnStateTestPacketConn{}
+	controlB := &turnStateTestPacketConn{}
+	relayA := &turnStateTestPacketConn{}
+	relayB := &turnStateTestPacketConn{}
+	state.clientConns["turn:a.example:3478"] = controlA
+	state.clientConns["turn:b.example:3478"] = controlB
+	state.addRelayConn("198.51.100.10:50000", "turn:a.example:3478", relayA)
+	state.addRelayConn("198.51.100.11:50001", "turn:b.example:3478", relayB)
+	maA, _ := multiaddr.NewMultiaddr("/ip4/198.51.100.10/udp/50000/quic-v1")
+	maB, _ := multiaddr.NewMultiaddr("/ip4/198.51.100.11/udp/50001/quic-v1")
+	state.setRelayAddrs([]multiaddr.Multiaddr{maA, maB})
+
+	state.retireServer("turn:a.example:3478")
+	if !controlA.closed.Load() || !relayA.closed.Load() {
+		t.Fatal("retiring server A did not close its control and relay sockets")
+	}
+	if controlB.closed.Load() || relayB.closed.Load() {
+		t.Fatal("retiring server A closed server B's resources")
+	}
+	addrs := state.getRelayAddrs()
+	if len(addrs) != 1 || addrs[0].String() != maB.String() {
+		t.Fatalf("remaining relay addresses = %v, want only %s", addrs, maB)
+	}
+}
