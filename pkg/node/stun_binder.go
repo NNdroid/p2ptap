@@ -512,8 +512,9 @@ func (n *Node) stunBindOnceChecked(ctx context.Context) bool {
 }
 
 // publishSTUNAddressChanges republishes the current dialable endpoint set
-// through peek-map whenever the per-Node STUN observations or NAT verdict
-// change. AddrsFactory reads the same Node-owned state dynamically.
+// through peek-map whenever the per-Node STUN addresses, NAT mapping verdict,
+// or listener-port preservation capability changes. AddrsFactory reads the
+// same Node-owned state dynamically.
 func (n *Node) publishSTUNAddressChanges(prevUDP, prevTCP []multiaddr.Multiaddr, prevNAT int32, prevCanAdvertise bool) bool {
 	changed := !equalAddrs(prevUDP, n.stunUDPAddrs()) ||
 		!equalAddrs(prevTCP, n.stunTCPAddrs()) || prevNAT != n.stunNATType() ||
