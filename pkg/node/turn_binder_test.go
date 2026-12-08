@@ -1,7 +1,14 @@
 package node
 
 import (
+	"errors"
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/multiformats/go-multiaddr"
+	turn "github.com/pion/turn/v4"
 )
 
 // TestUsableTURNServersSplitsOnCredentials is the regression test for
@@ -16,6 +23,7 @@ func TestUsableTURNServersSplitsOnCredentials(t *testing.T) {
 		"turn:u2:p2@ok2.example.com:3478",                     // userinfo form: kept
 		"",                                                    // unparseable: dropped
 		"turn:ok3.example.com:3478?username=u3&credential=c3", // kept
+		"turn:ok1.example.com:3478?username=u1&credential=c1", // duplicate: allocate once
 	}
 	usable, dropped := usableTURNServers(servers)
 
@@ -91,5 +99,238 @@ func TestHasTURNCredentials(t *testing.T) {
 		if got := hasTURNCredentials(input); got != want {
 			t.Errorf("hasTURNCredentials(%q) = %v, want %v", input, got, want)
 		}
+	}
+}
+
+
+type turnStateTestPacketConn struct {
+	closed  atomic.Bool
+	onClose func()
+}
+
+func (c *turnStateTestPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, net.ErrClosed
+}
+func (c *turnStateTestPacketConn) WriteTo([]byte, net.Addr) (int, error) {
+	if c.closed.Load() { return 0, net.ErrClosed }
+	return 0, nil
+}
+func (c *turnStateTestPacketConn) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	c.closed.Store(true)
+	return nil
+}
+func (c *turnStateTestPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 40000}
+}
+func (c *turnStateTestPacketConn) SetDeadline(time.Time) error { return nil }
+func (c *turnStateTestPacketConn) SetReadDeadline(time.Time) error { return nil }
+func (c *turnStateTestPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestNodeTURNStateIsIsolated(t *testing.T) {
+	a, b := newNodeTURNState(), newNodeTURNState()
+
+	// Replacing an allocation for the same server URL must release its old
+	// control socket instead of leaking one UDP socket per refresh cycle.
+	oldControl, newControl := &turnStateTestPacketConn{}, &turnStateTestPacketConn{}
+	a.addClient("turn:relay.example:3478", nil, oldControl)
+	a.addClient("turn:relay.example:3478", nil, newControl)
+	if !oldControl.closed.Load() {
+		t.Fatal("replacing a TURN client did not close its previous control socket")
+	}
+	addr, err := multiaddr.NewMultiaddr("/ip4/198.51.100.10/udp/50000/quic-v1")
+	if err != nil { t.Fatal(err) }
+	connA := &turnStateTestPacketConn{}
+	connB := &turnStateTestPacketConn{}
+	keyA, keyB := "198.51.100.10:50000", "198.51.100.11:50001"
+
+	a.setRelayAddrs([]multiaddr.Multiaddr{addr})
+	a.addRelayConn(keyA, "turn:relay-a.example:3478", connA)
+	b.addRelayConn(keyB, "turn:relay-b.example:3478", connB)
+
+	if got := b.getRelayAddrs(); len(got) != 0 {
+		t.Fatalf("node B inherited node A relay addresses: %v", got)
+	}
+	if _, ok := b.getRelayConn(keyA); ok {
+		t.Fatal("node B can see node A relay PacketConn")
+	}
+	if got, ok := a.getRelayConn(keyA); !ok || got != connA {
+		t.Fatal("node A lost its own relay PacketConn")
+	}
+	if owner, ok := a.relayOwner(keyA); !ok || owner != "turn:relay-a.example:3478" {
+		t.Fatalf("relay owner = %q, %v; want node A's configured TURN server", owner, ok)
+	}
+
+	a.closeAll()
+	if !newControl.closed.Load() {
+		t.Fatal("closing node A did not close its current TURN control socket")
+	}
+	if !connA.closed.Load() {
+		t.Fatal("closing node A did not close its relay PacketConn")
+	}
+	if connB.closed.Load() {
+		t.Fatal("closing node A closed node B relay PacketConn")
+	}
+	if _, ok := b.getRelayConn(keyB); !ok {
+		t.Fatal("node B lost its relay PacketConn after node A shutdown")
+	}
+	b.closeAll()
+}
+
+
+func TestNodeTURNStateDoesNotRetireClientDuringUse(t *testing.T) {
+	state := newNodeTURNState()
+	conn := &turnStateTestPacketConn{}
+	state.addClient("turn:relay.example:3478", nil, conn)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	used := make(chan struct{})
+	go func() {
+		state.withClients(func(clients map[string]*turn.Client) {
+			if _, ok := clients["turn:relay.example:3478"]; !ok {
+				t.Error("TURN client disappeared before permission refresh")
+			}
+			close(entered)
+			<-release
+		})
+		close(used)
+	}()
+	<-entered
+
+	removed := make(chan struct{})
+	go func() {
+		state.removeClientsNotIn(nil)
+		close(removed)
+	}()
+	select {
+	case <-removed:
+		t.Fatal("TURN client resource was retired while a caller still held it")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(release)
+	<-used
+	<-removed
+	if !conn.closed.Load() {
+		t.Fatal("retired TURN control socket was not closed after its user released the read lock")
+	}
+}
+
+
+func TestNodeTURNStateRefreshFailureThreshold(t *testing.T) {
+	state := newNodeTURNState()
+	refreshErr := errors.New("temporary TURN control failure")
+	for i := 0; i < 2; i++ {
+		if state.recordClientRefresh("turn:relay.example:3478", refreshErr) {
+			t.Fatalf("refresh failure %d retired the allocation too early", i+1)
+		}
+	}
+	if !state.recordClientRefresh("turn:relay.example:3478", refreshErr) {
+		t.Fatal("third consecutive refresh failure did not retire the allocation")
+	}
+	if state.recordClientRefresh("turn:relay.example:3478", nil) {
+		t.Fatal("successful refresh unexpectedly requested retirement")
+	}
+	if state.recordClientRefresh("turn:relay.example:3478", refreshErr) {
+		t.Fatal("successful refresh did not reset the consecutive failure count")
+	}
+}
+
+func TestNodeTURNStateRetireServerClosesOnlyOwnedResources(t *testing.T) {
+	state := newNodeTURNState()
+	controlA := &turnStateTestPacketConn{}
+	controlB := &turnStateTestPacketConn{}
+	relayA := &turnStateTestPacketConn{}
+	relayB := &turnStateTestPacketConn{}
+	state.clientConns["turn:a.example:3478"] = controlA
+	state.clientConns["turn:b.example:3478"] = controlB
+	state.addRelayConn("198.51.100.10:50000", "turn:a.example:3478", relayA)
+	state.addRelayConn("198.51.100.11:50001", "turn:b.example:3478", relayB)
+	maA, _ := multiaddr.NewMultiaddr("/ip4/198.51.100.10/udp/50000/quic-v1")
+	maB, _ := multiaddr.NewMultiaddr("/ip4/198.51.100.11/udp/50001/quic-v1")
+	state.setRelayAddrs([]multiaddr.Multiaddr{maA, maB})
+
+	state.retireServer("turn:a.example:3478")
+	if !controlA.closed.Load() || !relayA.closed.Load() {
+		t.Fatal("retiring server A did not close its control and relay sockets")
+	}
+	if controlB.closed.Load() || relayB.closed.Load() {
+		t.Fatal("retiring server A closed server B's resources")
+	}
+	addrs := state.getRelayAddrs()
+	if len(addrs) != 1 || addrs[0].String() != maB.String() {
+		t.Fatalf("remaining relay addresses = %v, want only %s", addrs, maB)
+	}
+}
+
+
+func TestNodeTURNStateHasAllocationRequiresClientAndRelay(t *testing.T) {
+	state := newNodeTURNState()
+	server := "turn:relay.example:3478"
+	key := "198.51.100.10:50000"
+	relay := &turnStateTestPacketConn{}
+	control := &turnStateTestPacketConn{}
+	state.addRelayConn(key, server, relay)
+	if state.hasAllocation(server) {
+		t.Fatal("relay PacketConn without a TURN client was considered a live allocation")
+	}
+	state.mu.Lock()
+	state.clients[server] = &turn.Client{}
+	state.clientConns[server] = control
+	state.mu.Unlock()
+	if !state.hasAllocation(server) {
+		t.Fatal("TURN client plus relay PacketConn was not recognized as a live allocation")
+	}
+	state.mu.Lock()
+	delete(state.clients, server)
+	delete(state.clientConns, server)
+	state.mu.Unlock()
+	_ = relay.Close()
+	_ = control.Close()
+}
+
+
+func TestNodeTURNStateClosesRelayBeforeControlSocket(t *testing.T) {
+	state := newNodeTURNState()
+	control := &turnStateTestPacketConn{}
+	relay := &turnStateTestPacketConn{
+		onClose: func() {
+			if control.closed.Load() {
+				t.Error("TURN control socket closed before relay deallocation")
+			}
+		},
+	}
+	state.clientConns["turn:relay.example:3478"] = control
+	state.addRelayConn("198.51.100.10:50000", "turn:relay.example:3478", relay)
+	state.closeAll()
+	if !relay.closed.Load() || !control.closed.Load() {
+		t.Fatal("TURN relay and control sockets were not both closed")
+	}
+}
+
+
+func TestIsTURNPeerPublicIPFiltersOverlayAndPrivateRanges(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{ip: "8.8.8.8", want: true},
+		{ip: "2606:4700:4700::1111", want: true},
+		{ip: "192.168.1.10", want: false},
+		{ip: "10.0.0.10", want: false},
+		{ip: "100.64.1.10", want: false},
+		{ip: "100.127.255.254", want: false},
+		{ip: "127.0.0.1", want: false},
+		{ip: "169.254.1.1", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.ip, func(t *testing.T) {
+			if got := isTURNPeerPublicIP(net.ParseIP(tc.ip)); got != tc.want {
+				t.Fatalf("isTURNPeerPublicIP(%s) = %v, want %v", tc.ip, got, tc.want)
+			}
+		})
 	}
 }
