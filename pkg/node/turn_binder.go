@@ -739,15 +739,6 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 	log.Debug("TURN bind cycle completed in %v: %d success, %d failure(s)", elapsed, successes, failures)
 
 	if len(discovered) > 0 {
-		// Create peer permissions before exposing newly allocated relay
-		// addresses to libp2p; otherwise the first inbound packets can arrive
-		// before the TURN server has authorized their source IPs.
-		if n.refreshTURNPermissions() {
-			// Refresh failures may have retired an existing allocation. Re-run
-			// the missing-allocation sweep now instead of waiting five minutes.
-			return n.turnBindOnce(ctx)
-		}
-
 		// Register new listeners before retiring old ones so a successful
 		// reallocation does not create an avoidable inbound-reachability gap.
 		oldAddrs := n.turnState.getRelayAddrs()
@@ -804,6 +795,13 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 
 		log.Info("TURN relay addresses UPDATED: %v", newAddrs)
 		n.turnState.setRelayAddrs(newAddrs)
+		// Authorize already-discovered peers immediately after publishing the
+		// relay addresses. The first periodic refresh is otherwise 60s away.
+		if n.refreshTURNPermissions() {
+			// Refresh failures may have retired an existing allocation. Re-run
+			// the missing-allocation sweep now instead of waiting five minutes.
+			return n.turnBindOnce(ctx)
+		}
 
 	} else {
 		prevAddrs := n.turnState.getRelayAddrs()
