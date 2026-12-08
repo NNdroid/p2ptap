@@ -743,7 +743,6 @@ func TestMuxEngineInboundRequestNotStored(t *testing.T) {
 	}
 }
 
-
 // TestMuxEngineForgedResponsesDoNotCancelLiveSession verifies that forged
 // responses with a live reqID are rejected without consuming the legitimate
 // request session. The real response must still be delivered afterwards.
