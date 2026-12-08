@@ -75,8 +75,8 @@ type PeerMeta struct {
 }
 
 type Node struct {
-	Host   host.Host
- 	DHT       *dht.IpfsDHT
+	Host      host.Host
+	DHT       *dht.IpfsDHT
 	Config    *config.Config
 	stunState *nodeSTUNState
 	// configPtr is the atomically-swappable configuration snapshot that the
