@@ -1094,6 +1094,24 @@ func (n *Node) retireTURNServer(serverURL string) {
 	}
 }
 
+// isTURNPeerPublicIP excludes private and shared-carrier address space.
+// RFC 6598 (100.64.0.0/10) is not a globally reachable peer endpoint; p2ptap
+// also commonly uses this range for its overlay addresses.
+var turnSharedCarrierRange = &net.IPNet{
+	IP:   net.IPv4(100, 64, 0, 0).To4(),
+	Mask: net.CIDRMask(10, 32),
+}
+
+func isTURNPeerPublicIP(ip net.IP) bool {
+	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() {
+		return false
+	}
+	if ip.To4() != nil && turnSharedCarrierRange.Contains(ip) {
+		return false
+	}
+	return true
+}
+
 // collectPeerAddresses gathers public endpoint IPs for every known peer, not
 // just currently connected peers. An inbound peer cannot be connected yet by
 // definition; without its advertised public endpoint the TURN server drops
