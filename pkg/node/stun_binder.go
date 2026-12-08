@@ -31,9 +31,9 @@ func stunAttrNames(msg *stun.Message) string {
 // NAT types inferred from STUN responses. Used to decide whether TURN relay
 // is needed: open/cone NATs can hole-punch directly, symmetric NATs cannot.
 const (
-	natOpen      int32 = iota // No NAT — direct connectivity, skip TURN
-	natCone                   // Cone NAT — hole punching works, skip TURN
-	natSymmetric              // Symmetric NAT — hole punching fails, need TURN
+	natOpen      int32 = iota // Public endpoint with no address/port translation
+	natCone                   // Endpoint-independent mapping; port preservation is tracked separately
+	natSymmetric              // Destination-dependent mapping; direct hole punching is unreliable
 	natUnknown                // Unknown — need TURN as fallback
 )
 
