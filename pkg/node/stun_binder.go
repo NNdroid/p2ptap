@@ -210,6 +210,7 @@ func querySTUNOnSocket(ctx context.Context, conn *net.UDPConn, server *net.UDPAd
 // independent temporary sockets used by the address-discovery fan-out.
 func detectNATMappingBehavior(ctx context.Context, candidates []*net.UDPAddr) (int32, bool, error) {
 	groups := make(map[string][]*net.UDPAddr)
+	seenServers := make(map[string]bool)
 	for _, addr := range candidates {
 		if addr == nil || addr.IP == nil {
 			continue
@@ -219,7 +220,8 @@ func detectNATMappingBehavior(ctx context.Context, candidates []*net.UDPAddr) (i
 			family = "udp4"
 		}
 		key := family + "/" + addr.IP.String()
-		if len(groups[key]) == 0 {
+		if !seenServers[key] {
+			seenServers[key] = true
 			groups[family] = append(groups[family], addr)
 		}
 	}
