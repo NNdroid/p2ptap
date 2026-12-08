@@ -87,6 +87,21 @@ func (s *nodeTURNState) forEachClient(fn func(string, *turn.Client)) {
 	}
 }
 
+// withClients holds the resource read lock for the full callback. Callers may
+// use the clients concurrently inside fn, while replacement/retirement waits.
+func (s *nodeTURNState) withClients(fn func(map[string]*turn.Client)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	clients := make(map[string]*turn.Client, len(s.clients))
+	for key, client := range s.clients {
+		clients[key] = client
+	}
+	fn(clients)
+}
+
 func (s *nodeTURNState) hasAllocation(serverURL string) bool {
 	if s == nil {
 		return false
@@ -1035,18 +1050,30 @@ func (n *Node) refreshTURNPermissions() bool {
 		err       error
 	}
 	results := make([]refreshResult, 0)
-	n.turnState.forEachClient(func(serverURL string, client *turn.Client) {
-		if client == nil {
-			return
+	n.turnState.withClients(func(clients map[string]*turn.Client) {
+		var wg sync.WaitGroup
+		var resultsMu sync.Mutex
+		for serverURL, client := range clients {
+			if client == nil {
+				continue
+			}
+			serverURL, client := serverURL, client
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				log.Debug("TURN permissions: refreshing for server %s", serverURL)
+				err := client.CreatePermission(addrs...)
+				resultsMu.Lock()
+				results = append(results, refreshResult{serverURL: serverURL, err: err})
+				resultsMu.Unlock()
+				if err != nil {
+					log.Warn("TURN permission refresh failed for %s: %v", serverURL, err)
+				} else {
+					log.Debug("TURN permissions: success for %s (%d addresses)", serverURL, len(addrs))
+				}
+			}()
 		}
-		log.Debug("TURN permissions: refreshing for server %s", serverURL)
-		err := client.CreatePermission(addrs...)
-		results = append(results, refreshResult{serverURL: serverURL, err: err})
-		if err != nil {
-			log.Warn("TURN permission refresh failed for %s: %v", serverURL, err)
-		} else {
-			log.Debug("TURN permissions: success for %s (%d addresses)", serverURL, len(addrs))
-		}
+		wg.Wait()
 	})
 
 	rebind := false
