@@ -652,8 +652,29 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		n.refreshTURNPermissions()
 	} else {
 		prevAddrs := n.turnState.getRelayAddrs()
-		if len(prevAddrs) > 0 {
-			log.Warn("TURN bind cycle produced no results — keeping %d previous relay address(es)", len(prevAddrs))
+		// Even when every new allocation fails, prune resources for servers
+		// removed from configuration while preserving still-configured relays.
+		retainedAddrs := make([]multiaddr.Multiaddr, 0, len(prevAddrs))
+		keepConnKeys := make(map[string]bool, len(prevAddrs))
+		for _, ma := range prevAddrs {
+			addr, addrErr := manet.ToNetAddr(ma)
+			if addrErr == nil {
+				owner, owned := n.turnState.relayOwner(addr.String())
+				if owned && configuredServers[owner] {
+					retainedAddrs = append(retainedAddrs, ma)
+					keepConnKeys[addr.String()] = true
+					continue
+				}
+			}
+			if err := n.Host.Network().ListenClose(ma); err != nil {
+				log.Debug("Failed to close removed TURN relay listener %s: %v", ma.String(), err)
+			}
+		}
+		n.turnState.removeClientsNotIn(configuredServers)
+		n.turnState.removeRelayConnsNotIn(keepConnKeys)
+		n.turnState.setRelayAddrs(retainedAddrs)
+		if len(retainedAddrs) > 0 {
+			log.Warn("TURN bind cycle produced no results — keeping %d configured relay address(es)", len(retainedAddrs))
 		} else {
 			log.Debug("TURN bind cycle produced no results")
 		}
