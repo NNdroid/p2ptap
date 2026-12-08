@@ -751,7 +751,7 @@ type logicalTestStream struct {
 func (s *logicalTestStream) Conn() network.Conn { return s.conn }
 
 type logicalTestConn struct {
-	network.Conn
+	*netConn
 	remote peer.ID
 }
 func (c *logicalTestConn) RemotePeer() peer.ID { return c.remote }
@@ -764,7 +764,7 @@ func TestMuxEngineDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
 	pipeA, _ := net.Pipe()
 	defer pipeA.Close()
 	base := &netStream{conn: pipeA, id: "logical", protoID: mux.ControlProtocolID}
-	st := &logicalTestStream{Stream: base, conn: &logicalTestConn{Conn: &netConn{}, remote: target}}
+	st := &logicalTestStream{Stream: base, conn: &logicalTestConn{netConn: &netConn{}, remote: target}}
 	eng := newMuxEngine(&Node{ctx: context.Background()})
 	eng.mu.Lock()
 	eng.streams[target] = st
