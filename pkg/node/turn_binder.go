@@ -18,6 +18,9 @@ import (
 	turn "github.com/pion/turn/v4"
 )
 
+// turnRelayAddrs is retained for the standalone p2ptap-boot binder and its
+// legacy exported accessors. Regular Node instances use nodeTURNState.relayAddrs.
+var turnRelayAddrs atomic.Pointer[[]multiaddr.Multiaddr]
 
 // nodeTURNState owns TURN clients, control sockets, relay sockets and
 // advertised relay endpoints for one Node. The package-level registries below
