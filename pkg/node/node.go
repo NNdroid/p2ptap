@@ -2074,7 +2074,6 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		}
 	}
 	var kdht *dht.IpfsDHT
-	var err error
 	if len(bootstrapInfos) > 0 {
 		kdht, err = dht.New(h, dht.BootstrapPeers(bootstrapInfos...))
 	} else {
