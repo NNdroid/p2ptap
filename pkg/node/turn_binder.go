@@ -294,7 +294,7 @@ func addTURNClient(key string, client *turn.Client, conn net.PacketConn) {
 	// closing the previous Pion client and its separately-owned UDP socket
 	// leaked one allocation, socket and receive goroutine every cycle.
 	if oldClient != nil && oldClient != client {
-		_ = oldClient.Close()
+		oldClient.Close()
 	}
 	if oldConn != nil && oldConn != conn {
 		_ = oldConn.Close()
@@ -634,7 +634,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 					continue
 				}
 			}
-			if err := n.Host.Network().ListenClose(ma); err != nil {
+			if err := n.CloseListenAddrs(ma); err != nil {
 				log.Debug("Failed to close stale TURN relay listener %s: %v", ma.String(), err)
 			}
 		}
@@ -666,7 +666,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 					continue
 				}
 			}
-			if err := n.Host.Network().ListenClose(ma); err != nil {
+			if err := n.CloseListenAddrs(ma); err != nil {
 				log.Debug("Failed to close removed TURN relay listener %s: %v", ma.String(), err)
 			}
 		}
@@ -842,7 +842,7 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 	// listener before replacing the PacketConn stored behind that endpoint.
 	// Otherwise libp2p could retain a listener bound to the old closed socket.
 	if _, exists := n.turnState.getRelayConn(relayAddrStr); exists {
-		if err := n.Host.Network().ListenClose(ma); err != nil {
+		if err := n.CloseListenAddrs(ma); err != nil {
 			log.Debug("Failed to rotate existing TURN listener %s: %v", ma.String(), err)
 		}
 	}
@@ -935,7 +935,7 @@ func (n *Node) closeTURNRelayListeners() {
 		return
 	}
 	for _, ma := range n.turnState.getRelayAddrs() {
-		if err := n.Host.Network().ListenClose(ma); err != nil {
+		if err := n.CloseListenAddrs(ma); err != nil {
 			log.Debug("Failed to close TURN relay listener %s during shutdown: %v", ma.String(), err)
 		}
 	}
