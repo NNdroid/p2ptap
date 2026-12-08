@@ -1093,7 +1093,8 @@ var turnSharedCarrierRange = &net.IPNet{
 }
 
 func isTURNPeerPublicIP(ip net.IP) bool {
-	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() {
+	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() ||
+		ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
 		return false
 	}
 	if ip.To4() != nil && turnSharedCarrierRange.Contains(ip) {
@@ -1136,7 +1137,7 @@ func (n *Node) collectPeerAddresses() []net.Addr {
 			// TURN permissions are IP-scoped. Avoid wasting permission
 			// transactions on loopback, link-local and private LAN endpoints;
 			// the peer's public/reflexive endpoint is the useful candidate.
-			if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			if !isTURNPeerPublicIP(ip) {
 				continue
 			}
 			key := ip.String()
