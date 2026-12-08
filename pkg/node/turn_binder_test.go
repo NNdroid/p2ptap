@@ -189,7 +189,10 @@ func TestNodeTURNStateDoesNotRetireClientDuringUse(t *testing.T) {
 	release := make(chan struct{})
 	used := make(chan struct{})
 	go func() {
-		state.forEachClient(func(_ string, _ *turn.Client) {
+		state.withClients(func(clients map[string]*turn.Client) {
+			if _, ok := clients["turn:relay.example:3478"]; !ok {
+				t.Error("TURN client disappeared before permission refresh")
+			}
 			close(entered)
 			<-release
 		})
