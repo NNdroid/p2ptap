@@ -87,6 +87,9 @@ func DetectDefaultEgressInterface() {
 func getDefaultEgressInterfaceForAddress(address string) (index uint32, name string, err error) {
 	host, _, splitErr := net.SplitHostPort(address)
 	if splitErr != nil { host = address }
+	// net.ParseIP does not accept an RFC 4007 zone identifier. Remove it
+	// only for address-family classification; preserve the dial address.
+	if zone := strings.LastIndexByte(host, '%'); zone >= 0 { host = host[:zone] }
 	ip := net.ParseIP(host)
 	if ip == nil || ip.To4() != nil { return GetDefaultEgressInterface() }
 	defaultEgressMu.RLock()
