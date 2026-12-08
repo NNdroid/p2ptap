@@ -76,8 +76,8 @@ func (n *Node) handleDataMuxVTP(s network.Stream, from peer.ID, payload []byte, 
 		n.protoTracker.Data.RecordRx(1, uint64(len(payload)))
 	}
 	// Return-path liveness, mirroring handleStream: an inbound frame from `from`
-	// proves its return path is alive. label/path arrive pre-computed from the
-	// read loop (see muxDataJob) — they are immutable per connection.
+	// proves its return path is alive. label/path arrive pre-computed once by the per-stream
+	// reader and are immutable for this connection.
 	n.notePeerRxTransport(from, label, "")
 	decScratch := acquireMuxDecScratch()
 	defer releaseMuxDecScratch(decScratch)
