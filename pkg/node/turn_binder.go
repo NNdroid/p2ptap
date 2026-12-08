@@ -519,12 +519,18 @@ func natTypeName(t int32) string {
 func (n *Node) turnBindOnce(ctx context.Context) error {
 	servers := n.config().TurnServers
 	if len(servers) == 0 {
+		// Hot reload may remove TURN configuration after a previous
+		// allocation. Do not leave its listener, client, or relay socket alive.
+		n.closeTURNRelayListeners()
+		n.turnState.closeAll()
 		return nil
 	}
 
 	usable, dropped := usableTURNServers(servers)
 	warnUnusableTURNServers(dropped)
 	if len(usable) == 0 {
+		n.closeTURNRelayListeners()
+		n.turnState.closeAll()
 		return nil
 	}
 
