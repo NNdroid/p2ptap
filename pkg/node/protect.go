@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"runtime"
+	"time"
 	"strings"
 	"sync"
 	"syscall"
@@ -317,7 +318,8 @@ func dialInterfaceForAddress(address string) string {
 	if port == "" {
 		port = "9"
 	}
-	conn, err := net.Dial("udp", net.JoinHostPort(host, port))
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := dialer.Dial("udp", net.JoinHostPort(host, port))
 	if err == nil {
 		local, ok := conn.LocalAddr().(*net.UDPAddr)
 		_ = conn.Close()
