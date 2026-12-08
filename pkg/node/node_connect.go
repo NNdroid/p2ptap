@@ -1643,11 +1643,6 @@ var dialLimiter = make(chan struct{}, 32)
 // mid-flight and peers would stay pinned to relay forever.
 const directRaceGracePeriod = 10 * time.Second
 
-// dialingMu guards dialingDone. A peer with an entry is already being dialed;
-// concurrent callers wait on the channel and reuse the result instead of
-// launching a second competing dial (which can cause libp2p transport conflicts).
-var dialingMu sync.Mutex
-var dialingDone = make(map[peer.ID]chan struct{})
 
 // allAddrsLoopback reports whether every address is loopback — i.e. the peer is
 // ourselves. It is intentionally stricter than allAddrsLocal: private/ULA
@@ -1854,9 +1849,9 @@ func (n *Node) dialInParallel(ctx context.Context, pi peer.AddrInfo, peerType st
 	// Coalesce concurrent dials to the same peer. If a dial is already in flight,
 	// wait for it and reuse its outcome instead of launching a competing dial
 	// (which can trigger libp2p transport conflicts / disconnects).
-	dialingMu.Lock()
-	if done, ok := dialingDone[pi.ID]; ok {
-		dialingMu.Unlock()
+	n.dialingMu.Lock()
+	if done, ok := n.dialingDone[pi.ID]; ok {
+		n.dialingMu.Unlock()
 		select {
 		case <-done:
 		case <-ctx.Done():
@@ -1867,14 +1862,22 @@ func (n *Node) dialInParallel(ctx context.Context, pi peer.AddrInfo, peerType st
 		}
 		return fmt.Errorf("peer %s not connected after concurrent dial", pi.ID.String())
 	}
+	if n.dialingDone == nil {
+		n.dialingDone = make(map[peer.ID]chan struct{})
+	}
 	doneCh := make(chan struct{})
-	dialingDone[pi.ID] = doneCh
-	dialingMu.Unlock()
+	n.dialingDone[pi.ID] = doneCh
+	n.dialingMu.Unlock()
+
+	var finishDialOnce sync.Once
+	finishDial := func() { finishDialOnce.Do(func() { close(doneCh) }) }
 	defer func() {
-		dialingMu.Lock()
-		delete(dialingDone, pi.ID)
-		close(doneCh)
-		dialingMu.Unlock()
+		n.dialingMu.Lock()
+		if n.dialingDone[pi.ID] == doneCh {
+			delete(n.dialingDone, pi.ID)
+		}
+		finishDial()
+		n.dialingMu.Unlock()
 	}()
 
 	// Bound concurrent dials globally so a discovery/mDNS burst cannot turn into a
@@ -2107,6 +2110,11 @@ func (n *Node) dialInParallel(ctx context.Context, pi peer.AddrInfo, peerType st
 	}()
 
 	if first.err == nil {
+		// The first path is already connected. Wake coalesced callers now,
+		// before the direct-preference grace period below: they can reuse the
+		// relay connection instead of waiting up to 10 seconds for this caller
+		// to finish its optional direct-path upgrade race.
+		finishDial()
 		// DIRECT-FIRST preference: when the relay race won (it usually starts
 		// faster because the bootstrap hop is already connected), do NOT settle
 		// immediately — keep waiting for the direct dial result up to a grace

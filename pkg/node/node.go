@@ -326,6 +326,11 @@ type Node struct {
 	// Reconnect cooldown per peer to prevent rapid-fire reconnect loops on send failures
 	lastReconnectTime map[peer.ID]time.Time
 
+	// Per-node single-flight dial state. Package-global state made two Node
+	// instances in one process wait on each other's connection attempts.
+	dialingMu   sync.Mutex
+	dialingDone map[peer.ID]chan struct{}
+
 	// Normal overlay->TAP writes are copied into pooled, owned buffers and
 	// drained by one dedicated writer. Receive handlers therefore do not all
 	// block on the native TAP syscall / tapWriteMu under multi-stream load.
