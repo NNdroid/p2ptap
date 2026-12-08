@@ -474,6 +474,10 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 
 		log.Info("TURN relay addresses UPDATED: %v", discovered)
 		setTURNRelayAddrs(discovered)
+		// Authorize already-discovered peers immediately after allocation;
+		// waiting for the first 60-second refresh leaves the fresh relay unable
+		// to accept inbound QUIC packets during its initial lifetime.
+		n.refreshTURNPermissions()
 	} else {
 		prevAddrs := getTURNRelayAddrs()
 		if len(prevAddrs) > 0 {
