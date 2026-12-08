@@ -277,6 +277,7 @@ func detectNATMappingBehavior(ctx context.Context, candidates []*net.UDPAddr) (i
 		}
 		mapped, queryErr := querySTUNOnSocket(ctx, conn, server)
 		if queryErr != nil {
+			log.Debug("STUN shared-socket mapping probe failed for %s: %v", server, queryErr)
 			continue
 		}
 		if firstMapping == nil {
