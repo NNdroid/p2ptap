@@ -285,10 +285,9 @@ func listenerProtectControl(network, address string, c syscall.RawConn) error {
 }
 
 // resolveProtectIfName returns the interface name a socket should be pinned to
-// via SO_BINDTODEVICE / IP_UNICAST_IF. If an explicit, usable NIC name is
-// supplied it is returned as-is; otherwise the interface is derived from the
-// socket address (concrete IP -> the interface that owns it; unspecified
-// 0.0.0.0 / :: -> the cached default egress interface).
+// via SO_BINDTODEVICE / IP_UNICAST_IF. An explicit NIC override wins; otherwise
+// outbound dials use the interface selected by the kernel's route lookup, with
+// the cached default physical egress as a fallback.
 //
 // This exists because the dial/tolerant control hooks receive the peer address
 // (e.g. "192.168.100.226:34995" or "0.0.0.0:5857"), and passing that string
