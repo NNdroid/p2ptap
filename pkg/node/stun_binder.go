@@ -105,11 +105,11 @@ func (s *nodeSTUNState) needsTURN() bool {
 	return t == natSymmetric || t == natUnknown
 }
 
-// canAdvertiseReflexiveUDP is deliberately conservative. A single STUN
-// mapping on a temporary socket cannot prove endpoint-independent mapping;
-// when the mapped port differs, the NAT type is unknown (not necessarily
-// symmetric), and rebinding that IP onto the libp2p listener port would
-// advertise an endpoint that may not exist.
+// canAdvertiseReflexiveUDP is an advertising gate, not a complete RFC NAT
+// behavior classification. natCone means the successful temporary probes all
+// preserved their source ports; any changed or conflicting sample is
+// natUnknown, because rebinding that public IP onto a libp2p listener port
+// would otherwise advertise an endpoint that may not exist.
 func (s *nodeSTUNState) canAdvertiseReflexiveUDP() bool {
 	t := s.getNATType()
 	return t == natOpen || t == natCone
