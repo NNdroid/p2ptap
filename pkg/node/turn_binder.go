@@ -1118,16 +1118,6 @@ func (n *Node) collectPeerAddresses() []net.Addr {
 
 // closeTURNRelayListeners unregisters every relay multiaddr owned by this
 // binder before its PacketConns are closed during node shutdown.
-func (n *Node) closeTURNRelayListeners() {
-	if n == nil || n.Host == nil {
-		return
-	}
-	for _, ma := range n.turnState.getRelayAddrs() {
-		n.CloseListenAddrs(ma)
-	}
-	n.turnState.setRelayAddrs(nil)
-}
-
 // closeTURNResources deallocates relay sockets before unregistering their
 // listeners. RelayConn.Close sends Refresh(LIFETIME=0) using the live client.
 func (n *Node) closeTURNResources() {
