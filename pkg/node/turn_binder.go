@@ -73,20 +73,6 @@ func (s *nodeTURNState) addClient(key string, client *turn.Client, conn net.Pack
 	if oldConn != nil && oldConn != conn { _ = oldConn.Close() }
 }
 
-// forEachClient holds a read lock while the caller uses each client. This
-// prevents allocation replacement, pruning, or shutdown from closing a TURN
-// client while CreatePermission is in flight.
-func (s *nodeTURNState) forEachClient(fn func(string, *turn.Client)) {
-	if s == nil || fn == nil {
-		return
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for key, client := range s.clients {
-		fn(key, client)
-	}
-}
-
 // withClients holds the resource read lock for the full callback. Callers may
 // use the clients concurrently inside fn, while replacement/retirement waits.
 func (s *nodeTURNState) withClients(fn func(map[string]*turn.Client)) {
