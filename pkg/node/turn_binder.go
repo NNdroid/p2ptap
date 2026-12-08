@@ -24,8 +24,9 @@ import (
 // remain only for the standalone p2ptap-boot binder.
 type nodeTURNState struct {
 	mu         sync.RWMutex
-	clients    map[string]*turn.Client
-	clientConns map[string]net.PacketConn
+	clients        map[string]*turn.Client
+	clientConns    map[string]net.PacketConn
+	clientFailures map[string]int
 	relayConns  map[string]net.PacketConn
 	relayOwners map[string]string
 	relayAddrs  atomic.Pointer[[]multiaddr.Multiaddr]
@@ -33,8 +34,9 @@ type nodeTURNState struct {
 
 func newNodeTURNState() *nodeTURNState {
 	return &nodeTURNState{
-		clients: make(map[string]*turn.Client),
-		clientConns: make(map[string]net.PacketConn),
+		clients:        make(map[string]*turn.Client),
+		clientConns:    make(map[string]net.PacketConn),
+		clientFailures: make(map[string]int),
 		relayConns:  make(map[string]net.PacketConn),
 		relayOwners: make(map[string]string),
 	}
@@ -65,6 +67,7 @@ func (s *nodeTURNState) addClient(key string, client *turn.Client, conn net.Pack
 	s.mu.Lock()
 	oldClient, oldConn := s.clients[key], s.clientConns[key]
 	s.clients[key], s.clientConns[key] = client, conn
+	delete(s.clientFailures, key)
 	s.mu.Unlock()
 	if oldClient != nil && oldClient != client { oldClient.Close() }
 	if oldConn != nil && oldConn != conn { _ = oldConn.Close() }
@@ -84,6 +87,111 @@ func (s *nodeTURNState) forEachClient(fn func(string, *turn.Client)) {
 	}
 }
 
+func (s *nodeTURNState) hasAllocation(serverURL string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.clients[serverURL] == nil {
+		return false
+	}
+	for key, owner := range s.relayOwners {
+		if owner == serverURL && s.relayConns[key] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *nodeTURNState) recordClientRefresh(serverURL string, refreshErr error) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if refreshErr == nil {
+		delete(s.clientFailures, serverURL)
+		return false
+	}
+	s.clientFailures[serverURL]++
+	return s.clientFailures[serverURL] >= 3
+}
+
+func (s *nodeTURNState) relayAddrsForServer(serverURL string) []multiaddr.Multiaddr {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []multiaddr.Multiaddr
+	p := s.relayAddrs.Load()
+	if p == nil {
+		return nil
+	}
+	for _, ma := range *p {
+		addr, err := manet.ToNetAddr(ma)
+		if err != nil {
+			continue
+		}
+		if s.relayOwners[addr.String()] == serverURL {
+			out = append(out, ma)
+		}
+	}
+	return out
+}
+
+func (s *nodeTURNState) retireServer(serverURL string) {
+	if s == nil {
+		return
+	}
+	var clients []*turn.Client
+	var conns []net.PacketConn
+	s.mu.Lock()
+	if client := s.clients[serverURL]; client != nil {
+		clients = append(clients, client)
+		delete(s.clients, serverURL)
+	}
+	if conn := s.clientConns[serverURL]; conn != nil {
+		conns = append(conns, conn)
+		delete(s.clientConns, serverURL)
+	}
+	delete(s.clientFailures, serverURL)
+	removed := make(map[string]bool)
+	for key, owner := range s.relayOwners {
+		if owner == serverURL {
+			removed[key] = true
+			if conn := s.relayConns[key]; conn != nil {
+				conns = append(conns, conn)
+			}
+			delete(s.relayConns, key)
+			delete(s.relayOwners, key)
+		}
+	}
+	if p := s.relayAddrs.Load(); p != nil {
+		kept := make([]multiaddr.Multiaddr, 0, len(*p))
+		for _, ma := range *p {
+			addr, err := manet.ToNetAddr(ma)
+			if err == nil && removed[addr.String()] {
+				continue
+			}
+			kept = append(kept, ma)
+		}
+		if len(kept) == 0 {
+			s.relayAddrs.Store(nil)
+		} else {
+			s.relayAddrs.Store(&kept)
+		}
+	}
+	s.mu.Unlock()
+	for _, client := range clients {
+		client.Close()
+	}
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
 func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
 	if s == nil { return }
 	var clients []*turn.Client
@@ -93,6 +201,7 @@ func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
 		if !keep[key] {
 			clients = append(clients, client)
 			delete(s.clients, key)
+			delete(s.clientFailures, key)
 			if conn := s.clientConns[key]; conn != nil {
 				conns = append(conns, conn)
 				delete(s.clientConns, key)
@@ -160,6 +269,7 @@ func (s *nodeTURNState) closeAll() {
 	for _, conn := range s.relayConns { conns = append(conns, conn) }
 	s.clients = make(map[string]*turn.Client)
 	s.clientConns = make(map[string]net.PacketConn)
+	s.clientFailures = make(map[string]int)
 	s.relayConns = make(map[string]net.PacketConn)
 	s.relayOwners = make(map[string]string)
 	s.relayAddrs.Store(nil)
