@@ -3299,8 +3299,10 @@ func (n *Node) Start() {
 	// bootstrap. This keeps construction non-blocking and avoids bootstrapping
 	// against an empty routing table.
 	if n.DHT != nil {
-		n.wg.Add(1)
-		go n.bootstrapDHTAfterConfiguredPeer()
+		n.dhtBootstrapOnce.Do(func() {
+			n.wg.Add(1)
+			go n.bootstrapDHTAfterConfiguredPeer()
+		})
 	}
 
 	// Start TAP Read Pipeline Goroutine
