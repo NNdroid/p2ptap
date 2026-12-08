@@ -55,8 +55,10 @@ type muxEngine struct {
 	// bounded FIFO queue. Handlers are self-contained (own recover, own
 	// inflight decrement) and never write to the stream, so they are safe to
 	// run on pooled workers.
-	dataJobs     chan muxDataJob
-	dataPoolOnce sync.Once
+	dataPoolMu     sync.Mutex
+	dataJobs       chan muxDataJob
+	dataPoolClosed bool
+	dataPoolWG     sync.WaitGroup
 }
 
 // muxDataFrameWorkerCount sizes the data-frame pool. The pipeline is mostly
@@ -97,12 +99,18 @@ type muxDataJob struct {
 // false when the queue is full (caller drops the frame and releases its
 // inflight slot).
 func (e *muxEngine) submitDataFrame(job muxDataJob) bool {
-	e.dataPoolOnce.Do(func() {
+	e.dataPoolMu.Lock()
+	defer e.dataPoolMu.Unlock()
+	if e.dataPoolClosed {
+		return false
+	}
+	if e.dataJobs == nil {
 		e.dataJobs = make(chan muxDataJob, muxDataFrameQueueDepth)
 		for i := 0; i < muxDataFrameWorkerCount(); i++ {
+			e.dataPoolWG.Add(1)
 			go e.runDataWorker()
 		}
-	})
+	}
 	select {
 	case e.dataJobs <- job:
 		return true
@@ -111,9 +119,28 @@ func (e *muxEngine) submitDataFrame(job muxDataJob) bool {
 	}
 }
 
-// runDataWorker drains the data-job queue. The workers live for the engine's
-// lifetime; each job's handler decrements the inflight counter exactly once.
+// CloseDataWorkers prevents new submissions, closes the queue and waits for
+// accepted jobs to drain. The mutex makes closing safe against concurrent
+// stream readers submitting their final frames during Node shutdown.
+func (e *muxEngine) CloseDataWorkers() {
+	if e == nil {
+		return
+	}
+	e.dataPoolMu.Lock()
+	if !e.dataPoolClosed {
+		e.dataPoolClosed = true
+		if e.dataJobs != nil {
+			close(e.dataJobs)
+		}
+	}
+	e.dataPoolMu.Unlock()
+	e.dataPoolWG.Wait()
+}
+
+// runDataWorker drains the data-job queue. Workers exit after the queue is
+// closed; each accepted job's handler decrements the inflight counter once.
 func (e *muxEngine) runDataWorker() {
+	defer e.dataPoolWG.Done()
 	for job := range e.dataJobs {
 		inflight := &e.inflightDataFrames
 		switch job.kind {
