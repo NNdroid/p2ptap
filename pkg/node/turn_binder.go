@@ -56,7 +56,8 @@ func (s *nodeTURNState) getRelayAddrs() []multiaddr.Multiaddr {
 
 func (s *nodeTURNState) addClient(key string, client *turn.Client, conn net.PacketConn) {
 	if s == nil {
-		addTURNClient(key, client, conn)
+		if client != nil { client.Close() }
+		if conn != nil { _ = conn.Close() }
 		return
 	}
 	s.mu.Lock()
@@ -77,7 +78,7 @@ func (s *nodeTURNState) clientsSnapshot() map[string]*turn.Client {
 }
 
 func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
-	if s == nil { removeTURNClientsNotIn(keep); return }
+	if s == nil { return }
 	var clients []*turn.Client
 	var conns []net.PacketConn
 	s.mu.Lock()
@@ -97,7 +98,10 @@ func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
 }
 
 func (s *nodeTURNState) addRelayConn(key string, conn net.PacketConn) {
-	if s == nil { addTURNRelayConn(key, conn); return }
+	if s == nil {
+		if conn != nil { _ = conn.Close() }
+		return
+	}
 	s.mu.Lock()
 	old := s.relayConns[key]
 	s.relayConns[key] = conn
@@ -106,7 +110,7 @@ func (s *nodeTURNState) addRelayConn(key string, conn net.PacketConn) {
 }
 
 func (s *nodeTURNState) getRelayConn(key string) (net.PacketConn, bool) {
-	if s == nil { return getTURNRelayConn(key) }
+	if s == nil { return nil, false }
 	s.mu.RLock()
 	conn, ok := s.relayConns[key]
 	s.mu.RUnlock()
@@ -114,7 +118,7 @@ func (s *nodeTURNState) getRelayConn(key string) (net.PacketConn, bool) {
 }
 
 func (s *nodeTURNState) removeRelayConnsNotIn(keep map[string]bool) {
-	if s == nil { removeTURNRelayConnsNotIn(keep); return }
+	if s == nil { return }
 	var conns []net.PacketConn
 	s.mu.Lock()
 	for key, conn := range s.relayConns {
@@ -128,7 +132,7 @@ func (s *nodeTURNState) removeRelayConnsNotIn(keep map[string]bool) {
 }
 
 func (s *nodeTURNState) closeAll() {
-	if s == nil { removeAllTURNClients(); removeAllTURNRelayConns(); return }
+	if s == nil { return }
 	var clients []*turn.Client
 	var conns []net.PacketConn
 	s.mu.Lock()
