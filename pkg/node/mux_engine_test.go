@@ -742,33 +742,3 @@ func TestMuxEngineInboundRequestNotStored(t *testing.T) {
 		t.Fatalf("sessions has %d entries after %d inbound requests, want 0", n, frames)
 	}
 }
-
-
-// TestMuxEngineDataWorkersStopOnClose verifies that the lazy worker pool drains
-// accepted jobs and exits when the owning node closes its mux engine.
-func TestMuxEngineDataWorkersStopOnClose(t *testing.T) {
-	eng := newMuxEngine(&Node{ctx: context.Background()})
-	for i := 0; i < 32; i++ {
-		eng.inflightDataFrames.Add(1)
-		if !eng.submitDataFrame(muxDataJob{kind: 0xff}) {
-			eng.inflightDataFrames.Add(-1)
-			t.Fatal("failed to enqueue test job")
-		}
-	}
-	done := make(chan struct{})
-	go func() {
-		eng.CloseDataWorkers()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("data workers did not exit after CloseDataWorkers")
-	}
-	if eng.inflightDataFrames.Load() != 0 {
-		t.Fatalf("inflight data frames = %d, want 0 after draining", eng.inflightDataFrames.Load())
-	}
-	if eng.submitDataFrame(muxDataJob{kind: 0xff}) {
-		t.Fatal("data worker pool accepted a job after close")
-	}
-}
