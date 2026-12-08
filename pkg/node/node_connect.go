@@ -290,6 +290,16 @@ func (n *Node) relayOnlyDirectUpgradeLoop() {
 			flapWindow := resolveRelayUpgradeFlapWindow(cfg.RelayUpgradeFlapWindow)
 			relayOnly := n.relayUpgradeCandidates(time.Now(), flapWindow)
 
+			// WebRTC signaling has its own per-peer in-flight guard and 60s
+			// failure backoff. Run it independently of the direct-dial backoff:
+			// a peer whose ordinary direct dial reached the 30m cap must not also
+			// lose ICE retries for those same 30 minutes.
+			for _, pid := range n.relayOnlyPeerIDs() {
+				if pid != n.Host.ID() && !n.isBootstrapPeer(pid) && !n.isDirectlyConnected(pid) {
+					n.maybeWebRTCSignalUpgrade(pid)
+				}
+			}
+
 			// Parallel upgrades with a bounded semaphore: each attemptDirectUpgrade
 			// can take ~23s (8s DHT + 15s dial), so a serial loop of N peers can
 			// exceed the 30s tick interval. Cap at 4 concurrent to avoid dial storms.
