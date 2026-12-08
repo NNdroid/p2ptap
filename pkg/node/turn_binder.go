@@ -108,7 +108,7 @@ func (s *nodeTURNState) hasAllocation(serverURL string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.clients[serverURL] == nil {
+	if s.clients[serverURL] == nil || s.clientConns[serverURL] == nil {
 		return false
 	}
 	for key, owner := range s.relayOwners {
