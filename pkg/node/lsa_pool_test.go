@@ -1,6 +1,7 @@
 package node
 
 import (
+	"net"
 	"sync"
 	"testing"
 	"time"
