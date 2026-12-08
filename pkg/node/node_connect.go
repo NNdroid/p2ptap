@@ -32,10 +32,8 @@ import (
 	"p2ptap/pkg/version"
 )
 
-// retryBootstrap retries DHT bootstrap with exponential backoff. The first attempt
-// often fails because bootstrap peer connections haven't been established yet
-// (the DialRanker needs time to connect to dnsaddr peers). Subsequent attempts
-// succeed once those connections are up. Returns nil on first success.
+// retryBootstrap retries DHT bootstrap with exponential backoff. It is called
+// only after Start has connected at least one configured discovery peer.
 func retryBootstrap(ctx context.Context, kdht *dht.IpfsDHT) error {
 	const maxAttempts = 3
 	var lastErr error
@@ -59,6 +57,50 @@ func retryBootstrap(ctx context.Context, kdht *dht.IpfsDHT) error {
 		return nil
 	}
 	return lastErr
+}
+
+
+func (n *Node) bootstrapDHTAfterConfiguredPeer() {
+	defer n.wg.Done()
+	if n == nil || n.DHT == nil || n.Host == nil {
+		return
+	}
+
+	cfg := n.config()
+	peerAddrs := make([]string, 0, len(cfg.BootstrapPeers)+len(cfg.StaticPeers))
+	peerAddrs = append(peerAddrs, cfg.BootstrapPeers...)
+	peerAddrs = append(peerAddrs, cfg.StaticPeers...)
+	if len(peerAddrs) == 0 {
+		return
+	}
+
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for _, raw := range peerAddrs {
+			ma, err := multiaddr.NewMultiaddr(raw)
+			if err != nil {
+				continue
+			}
+			info, err := peer.AddrInfoFromP2pAddr(ma)
+			if err == nil && n.Host.Network().Connectedness(info.ID) != network.NotConnected {
+				ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
+				err := retryBootstrap(ctx, n.DHT)
+				cancel()
+				if err != nil {
+					log.Warn("DHT bootstrap failed after configured peer connected: %v (discovery may still work via mDNS/static peers)", err)
+				} else {
+					log.Info("DHT bootstrapped successfully after discovery peer connection")
+				}
+				return
+			}
+		}
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (n *Node) connectWithRetry(pi peer.AddrInfo, peerType string, baseDelay time.Duration, maxRetries int) {
