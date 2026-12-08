@@ -65,3 +65,7 @@ func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
 func detectDefaultRouteInterface() (uint32, string, error) {
 	return 0, "", net.InvalidAddrError("default-route detection unsupported on Android")
 }
+
+func detectDefaultRouteInterface6() (uint32, string, error) {
+	return 0, "", net.InvalidAddrError("IPv6 default-route detection unsupported on Android")
+}

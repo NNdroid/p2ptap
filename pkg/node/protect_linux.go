@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -52,7 +53,7 @@ func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
 		// detected at process startup (before any Exit Node default route
 		// hijacked the TAP device), so P2P sockets still bind away from the
 		// tunnel even after the TAP becomes the default gateway.
-		_, name, err := GetDefaultEgressInterface()
+		_, name, err := getDefaultEgressInterfaceForAddress(address)
 		if err != nil || name == "" {
 			return nil
 		}
@@ -63,4 +64,58 @@ func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
 		return fmt.Errorf("SO_BINDTODEVICE %s failed: %w", wanIfName, err)
 	}
 	return nil
+}
+
+// detectDefaultRouteInterface6 resolves the IPv6 default route independently
+// from IPv4. Linux exposes it in /proc/net/ipv6_route; fields are hexadecimal.
+func detectDefaultRouteInterface6() (uint32, string, error) {
+	file, err := os.Open("/proc/net/ipv6_route")
+	if err != nil {
+		return 0, "", err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	var bestMetric uint64
+	var bestName string
+	found := false
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 10 || fields[0] != strings.Repeat("0", 32) || fields[1] != "00" {
+			continue
+		}
+
+		// /proc/net/ipv6_route flags use the Linux RTF_UP bit. Ignore stale
+		// or otherwise inactive ::/0 entries before comparing route metrics.
+		flags, parseErr := strconv.ParseUint(fields[8], 16, 32)
+		if parseErr != nil || flags&1 == 0 {
+			continue
+		}
+		metric, parseErr := strconv.ParseUint(fields[5], 16, 64)
+		if parseErr != nil {
+			continue
+		}
+		name := fields[9]
+		if isVirtualInterface(name) {
+			continue
+		}
+		iface, lookupErr := net.InterfaceByName(name)
+		if lookupErr != nil || iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		if !found || metric < bestMetric {
+			found, bestMetric, bestName = true, metric, name
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, "", err
+	}
+	if !found {
+		return 0, "", net.InvalidAddrError("no active physical IPv6 default route found")
+	}
+	iface, err := net.InterfaceByName(bestName)
+	if err != nil {
+		return 0, "", err
+	}
+	return uint32(iface.Index), bestName, nil
 }
