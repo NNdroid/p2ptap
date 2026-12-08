@@ -146,14 +146,15 @@ func (s *nodeTURNState) retireServer(serverURL string) {
 		return
 	}
 	var clients []*turn.Client
-	var conns []net.PacketConn
+	var clientConns []net.PacketConn
+	var relayConns []net.PacketConn
 	s.mu.Lock()
 	if client := s.clients[serverURL]; client != nil {
 		clients = append(clients, client)
 		delete(s.clients, serverURL)
 	}
 	if conn := s.clientConns[serverURL]; conn != nil {
-		conns = append(conns, conn)
+		clientConns = append(clientConns, conn)
 		delete(s.clientConns, serverURL)
 	}
 	delete(s.clientFailures, serverURL)
@@ -162,7 +163,7 @@ func (s *nodeTURNState) retireServer(serverURL string) {
 		if owner == serverURL {
 			removed[key] = true
 			if conn := s.relayConns[key]; conn != nil {
-				conns = append(conns, conn)
+				relayConns = append(relayConns, conn)
 			}
 			delete(s.relayConns, key)
 			delete(s.relayOwners, key)
@@ -184,14 +185,18 @@ func (s *nodeTURNState) retireServer(serverURL string) {
 		}
 	}
 	s.mu.Unlock()
+	// RelayConn.Close deallocates the TURN allocation. Keep its owning
+	// client and control socket alive until that request has been sent.
+	for _, conn := range relayConns {
+		_ = conn.Close()
+	}
 	for _, client := range clients {
 		client.Close()
 	}
-	for _, conn := range conns {
+	for _, conn := range clientConns {
 		_ = conn.Close()
 	}
 }
-
 func (s *nodeTURNState) removeClientsNotIn(keep map[string]bool) {
 	if s == nil { return }
 	var clients []*turn.Client
@@ -260,13 +265,22 @@ func (s *nodeTURNState) relayOwner(key string) (string, bool) {
 }
 
 func (s *nodeTURNState) closeAll() {
-	if s == nil { return }
+	if s == nil {
+		return
+	}
 	var clients []*turn.Client
-	var conns []net.PacketConn
+	var clientConns []net.PacketConn
+	var relayConns []net.PacketConn
 	s.mu.Lock()
-	for _, client := range s.clients { clients = append(clients, client) }
-	for _, conn := range s.clientConns { conns = append(conns, conn) }
-	for _, conn := range s.relayConns { conns = append(conns, conn) }
+	for _, client := range s.clients {
+		clients = append(clients, client)
+	}
+	for _, conn := range s.clientConns {
+		clientConns = append(clientConns, conn)
+	}
+	for _, conn := range s.relayConns {
+		relayConns = append(relayConns, conn)
+	}
 	s.clients = make(map[string]*turn.Client)
 	s.clientConns = make(map[string]net.PacketConn)
 	s.clientFailures = make(map[string]int)
@@ -274,13 +288,16 @@ func (s *nodeTURNState) closeAll() {
 	s.relayOwners = make(map[string]string)
 	s.relayAddrs.Store(nil)
 	s.mu.Unlock()
-	for _, client := range clients { client.Close() }
-	for _, conn := range conns { _ = conn.Close() }
+	for _, conn := range relayConns {
+		_ = conn.Close()
+	}
+	for _, client := range clients {
+		client.Close()
+	}
+	for _, conn := range clientConns {
+		_ = conn.Close()
+	}
 }
-
-// turnRelayAddrs holds the TURN relay multiaddrs discovered via allocation.
-var turnRelayAddrs atomic.Pointer[[]multiaddr.Multiaddr]
-
 func setTURNRelayAddrs(addrs []multiaddr.Multiaddr) {
 	if len(addrs) == 0 {
 		turnRelayAddrs.Store(nil)
@@ -763,8 +780,10 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 
 		// Keep clients for every still-configured server, even if a transient
 		// allocation failure prevented this cycle from replacing its client.
-		n.turnState.removeClientsNotIn(configuredServers)
+		// Close obsolete relay allocations before their owning clients and
+		// control sockets so RelayConn.Close can send a deallocation request.
 		n.turnState.removeRelayConnsNotIn(keepConnKeys)
+		n.turnState.removeClientsNotIn(configuredServers)
 
 		log.Info("TURN relay addresses UPDATED: %v", newAddrs)
 		n.turnState.setRelayAddrs(newAddrs)
@@ -790,8 +809,10 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 			}
 			n.CloseListenAddrs(ma)
 		}
-		n.turnState.removeClientsNotIn(configuredServers)
+		// Close obsolete relay allocations before their owning clients and
+		// control sockets so RelayConn.Close can send a deallocation request.
 		n.turnState.removeRelayConnsNotIn(keepConnKeys)
+		n.turnState.removeClientsNotIn(configuredServers)
 		n.turnState.setRelayAddrs(retainedAddrs)
 		if len(retainedAddrs) > 0 {
 			log.Warn("TURN bind cycle produced no results — keeping %d configured relay address(es)", len(retainedAddrs))
