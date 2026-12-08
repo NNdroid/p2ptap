@@ -203,17 +203,10 @@ func GetSocketControlHook(wanIfName string) func(network, address string, c sysc
 	}
 }
 
-// isOverlayIPAddress reports whether the given address falls inside one of
-// p2ptap's TAP/mesh overlay ranges (10.0.0.0/8, 172.16.0.0/12, fd00::/8). Such
-// addresses are routed through the virtual TAP tunnel, so sockets bound to or
-// dialing them must NOT be pinned to the physical NIC via IP_UNICAST_IF /
-// SO_BINDTODEVICE — doing so would break tunnel-local traffic.
-// isOverlayIPAddress reports whether the given address falls inside one of
-// the well-known TAP/VPN CIDRs. This standalone version uses a broad static
-// check and is suitable for callers that lack Node context (e.g.
-// physicalNICIPs, expandListenAddr). For callers that have a Node instance,
-// prefer the Node method n.isOverlayIPAddress which checks the actual
-// configured TAP networks.
+// isOverlayIPAddress reports whether an IP belongs to the configured TAP
+// overlay CIDRs. RFC1918 and CGNAT are not overlay ranges by definition:
+// they are routinely used by physical LANs and carrier networks, so only the
+// actual configured prefixes may bypass physical socket protection.
 func isOverlayIPAddress(address string) bool {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -223,22 +216,12 @@ func isOverlayIPAddress(address string) bool {
 	if ip == nil {
 		return false
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		// RFC1918 private ranges
-		if ip4[0] == 10 || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) {
-			return true
-		}
-		// CGNAT shared address space (100.64.0.0/10) — commonly used by TAP
-		// VPNs to avoid conflicts with corporate RFC1918 addresses.
-		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return true
-		}
-	} else if ip16 := ip.To16(); ip16 != nil {
-		// Teredo, IPv6 unique-local (fd00::/8), and IPv6 link-local
-		if ip16[0] == 0xfd || ip16[0] == 0xfc {
-			return true
-		}
-		if ip16[0] == 0xfe && ip16[1] == 0x80 {
+	ptr := overlayCIDRs.Load()
+	if ptr == nil {
+		return false
+	}
+	for _, cidr := range *ptr {
+		if cidr != nil && cidr.Contains(ip) {
 			return true
 		}
 	}
@@ -316,7 +299,39 @@ func resolveProtectIfName(wanIfName, address string) string {
 	if wanIfName != "" && wanIfName != "auto" {
 		return wanIfName
 	}
-	return listenerInterfaceForAddress(address)
+	return dialInterfaceForAddress(address)
+}
+
+// dialInterfaceForAddress asks the kernel which local address it would use
+// for a route to the remote endpoint, then maps that address back to its NIC.
+// A UDP connect performs route selection without sending a packet. This keeps
+// LAN traffic on a secondary interface instead of forcing it through the
+// cached default egress interface. If route lookup fails or resolves through a
+// virtual/TAP interface (e.g. after an Exit Node installs a /1 route), fall
+// back to the startup-cached physical default egress.
+func dialInterfaceForAddress(address string) string {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+		port = "9"
+	}
+	if port == "" {
+		port = "9"
+	}
+	conn, err := net.Dial("udp", net.JoinHostPort(host, port))
+	if err == nil {
+		local, ok := conn.LocalAddr().(*net.UDPAddr)
+		_ = conn.Close()
+		if ok && local.IP != nil {
+			if name, found := interfaceNameByIP(local.IP); found {
+				return name
+			}
+		}
+	}
+	if _, name, err := GetDefaultEgressInterface(); err == nil {
+		return name
+	}
+	return ""
 }
 
 // listenerInterfaceForAddress resolves the interface a listen address should be
