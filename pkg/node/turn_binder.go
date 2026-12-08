@@ -140,19 +140,14 @@ func (s *nodeTURNState) removeRelayConnsNotIn(keep map[string]bool) {
 	for _, conn := range conns { _ = conn.Close() }
 }
 
-func (s *nodeTURNState) relayConnKeysForServers(servers map[string]bool) map[string]bool {
-	keep := make(map[string]bool)
+func (s *nodeTURNState) relayOwner(key string) (string, bool) {
 	if s == nil {
-		return keep
+		return "", false
 	}
 	s.mu.RLock()
-	for key, serverURL := range s.relayOwners {
-		if servers[serverURL] {
-			keep[key] = true
-		}
-	}
+	owner, ok := s.relayOwners[key]
 	s.mu.RUnlock()
-	return keep
+	return owner, ok
 }
 
 func (s *nodeTURNState) closeAll() {
@@ -542,6 +537,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 	var discovered []multiaddr.Multiaddr
 	var successes, failures int
 	configuredServers := make(map[string]bool, len(usable))
+	successfulServers := make(map[string]bool, len(usable))
 	for _, server := range usable {
 		configuredServers[server] = true
 	}
@@ -581,6 +577,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 			mu.Lock()
 			successes++
 			discovered = append(discovered, relayAddrs...)
+			successfulServers[server] = true
 			mu.Unlock()
 		}(server)
 	}
@@ -594,6 +591,7 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// Register new listeners before retiring old ones so a successful
 		// reallocation does not create an avoidable inbound-reachability gap.
 		oldAddrs := n.turnState.getRelayAddrs()
+		newAddrs := append([]multiaddr.Multiaddr(nil), discovered...)
 		newSet := make(map[string]bool, len(discovered))
 		for _, ma := range discovered {
 			newSet[ma.String()] = true
@@ -606,33 +604,41 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 			}
 		}
 
-		// A listener is a resource too: explicitly unregister relay addresses
-		// that disappeared in this successful allocation generation.
-		for _, ma := range oldAddrs {
-			if !newSet[ma.String()] {
-				if err := n.Host.Network().ListenClose(ma); err != nil {
-					log.Debug("Failed to close stale TURN relay listener %s: %v", ma.String(), err)
-				}
-			}
-		}
-
-		keepConnKeys := n.turnState.relayConnKeysForServers(configuredServers)
-		for key := range keepConnKeys {
-			// Existing relay allocations for configured servers are retained
-			// when this cycle's reallocation failed; they remain a useful
-			// fallback until a replacement allocation succeeds.
-			_ = key
-		}
+		// Keep a previous allocation for a configured server when that
+		// server's refresh failed this cycle. Retiring its listener/socket
+		// would turn a transient control-plane outage into a data-plane outage.
+		keepConnKeys := make(map[string]bool, len(discovered)+len(oldAddrs))
 		for _, ma := range discovered {
 			if addr, err := manet.ToNetAddr(ma); err == nil {
 				keepConnKeys[addr.String()] = true
 			}
 		}
+		for _, ma := range oldAddrs {
+			if newSet[ma.String()] {
+				continue
+			}
+			addr, err := manet.ToNetAddr(ma)
+			if err == nil {
+				owner, owned := n.turnState.relayOwner(addr.String())
+				if owned && configuredServers[owner] && !successfulServers[owner] {
+					newAddrs = append(newAddrs, ma)
+					newSet[ma.String()] = true
+					keepConnKeys[addr.String()] = true
+					continue
+				}
+			}
+			if err := n.Host.Network().ListenClose(ma); err != nil {
+				log.Debug("Failed to close stale TURN relay listener %s: %v", ma.String(), err)
+			}
+		}
+
+		// Keep clients for every still-configured server, even if a transient
+		// allocation failure prevented this cycle from replacing its client.
 		n.turnState.removeClientsNotIn(configuredServers)
 		n.turnState.removeRelayConnsNotIn(keepConnKeys)
 
-		log.Info("TURN relay addresses UPDATED: %v", discovered)
-		n.turnState.setRelayAddrs(discovered)
+		log.Info("TURN relay addresses UPDATED: %v", newAddrs)
+		n.turnState.setRelayAddrs(newAddrs)
 		// Authorize already-discovered peers immediately after allocation;
 		// waiting for the first 60-second refresh leaves the fresh relay unable
 		// to accept inbound QUIC packets during its initial lifetime.
