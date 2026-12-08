@@ -115,7 +115,8 @@ func TestLSAPoolDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
 	target := peer.ID("boot-relay-peer")
 	pipeA, _ := net.Pipe()
 	defer pipeA.Close()
-	st := &netStream{conn: pipeA, id: "logical", protoID: protocol.ID("/p2ptap/test/1.0.0")}
+	base := &netStream{conn: pipeA, id: "logical", protoID: protocol.ID("/p2ptap/test/1.0.0")}
+	st := &logicalTestStream{Stream: base, conn: &logicalTestConn{Conn: &netConn{}, remote: target}}
 	pool.mu.Lock()
 	pool.streams[target] = st
 	pool.writeMu[target] = &sync.Mutex{}
