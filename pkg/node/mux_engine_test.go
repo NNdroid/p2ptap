@@ -742,3 +742,29 @@ func TestMuxEngineInboundRequestNotStored(t *testing.T) {
 		t.Fatalf("sessions has %d entries after %d inbound requests, want 0", n, frames)
 	}
 }
+
+
+// TestMuxEngineDropConnStreamsNilRemoteMultiaddr verifies that a logical
+// stream without a physical remote multiaddr is not dereferenced or removed
+// when an unrelated connection disconnects.
+func TestMuxEngineDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
+	target := peer.ID("boot-relay-peer")
+	pipeA, _ := net.Pipe()
+	defer pipeA.Close()
+	st := &netStream{conn: pipeA, id: "logical", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: context.Background()})
+	eng.mu.Lock()
+	eng.streams[target] = st
+	eng.writeMu[target] = &sync.Mutex{}
+	eng.mu.Unlock()
+
+	if eng.DropConnStreams(target, &netConn{}) {
+		t.Fatal("logical stream with nil multiaddr must not be dropped")
+	}
+	eng.mu.Lock()
+	got := eng.streams[target]
+	eng.mu.Unlock()
+	if got != st {
+		t.Fatal("logical stream was removed")
+	}
+}
