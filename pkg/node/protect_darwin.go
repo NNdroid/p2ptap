@@ -41,7 +41,7 @@ func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
 		}
 	}
 	if ifIndex == 0 {
-		ifIndex, _, _ = GetDefaultEgressInterfaceForAddress(address)
+		ifIndex, _, _ = getDefaultEgressInterfaceForAddress(address)
 	}
 	if ifIndex == 0 {
 		return nil
