@@ -91,7 +91,7 @@ func protectSocketOS(fd uintptr, wanIfName, network, targetAddress string) error
 	}
 	if idx == 0 {
 		var err error
-		idx, name, err = GetDefaultEgressInterfaceForAddress(targetAddress)
+		idx, name, err = getDefaultEgressInterfaceForAddress(targetAddress)
 		if err != nil || idx == 0 {
 			// No usable physical egress: socket-level protection is unavailable.
 			// Do NOT fail the dial — the route table may still capture traffic,
