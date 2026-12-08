@@ -51,3 +51,16 @@ func protectedListenUDPForQUIC(network string, laddr *net.UDPAddr) (net.PacketCo
 	}
 	return ProtectedListenUDP(network, laddr)
 }
+
+// protectedListenUDPForQUICWithTURNState is the per-Node counterpart used by
+// ordinary P2P nodes. The standalone boot server keeps the package-level
+// lookup above, while separate Node instances never share relay PacketConns.
+func protectedListenUDPForQUICWithTURNState(state *nodeTURNState, network string, laddr *net.UDPAddr) (net.PacketConn, error) {
+	if state != nil {
+		if conn, ok := state.getRelayConn(laddr.String()); ok {
+			log.Debug("QUIC ConnManager: using node-owned TURN relay connection for %s", laddr.String())
+			return conn, nil
+		}
+	}
+	return ProtectedListenUDP(network, laddr)
+}
