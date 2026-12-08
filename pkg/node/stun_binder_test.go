@@ -73,3 +73,39 @@ func TestAggregateNATTypeIsConservative(t *testing.T) {
 		})
 	}
 }
+
+
+func TestClassifySingleServerNAT(t *testing.T) {
+	cases := []struct {
+		name   string
+		local  *net.UDPAddr
+		mapped *net.UDPAddr
+		want   int32
+	}{
+		{
+			name:   "public address unchanged",
+			local:  &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 40000},
+			mapped: &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 40000},
+			want:   natOpen,
+		},
+		{
+			name:   "port preserving mapping",
+			local:  &net.UDPAddr{IP: net.ParseIP("192.168.1.10"), Port: 40000},
+			mapped: &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 40000},
+			want:   natCone,
+		},
+		{
+			name:   "changed port is inconclusive",
+			local:  &net.UDPAddr{IP: net.ParseIP("192.168.1.10"), Port: 40000},
+			mapped: &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 51000},
+			want:   natUnknown,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifySingleServerNAT(tc.local, tc.mapped); got != tc.want {
+				t.Fatalf("classifySingleServerNAT() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
