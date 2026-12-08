@@ -27,15 +27,94 @@ var protectLog = logger.New("Protect")
 // can no longer trust the routing table, and recomputing it per-socket is both
 // wasteful and racy.
 var (
-	defaultEgressMu    sync.RWMutex
-	defaultEgressIndex uint32
-	defaultEgressName  string
-	defaultEgressErr   error
-	defaultEgressDone  bool
-	defaultEgress6Index uint32
-	defaultEgress6Name string
-	defaultEgress6Err error
+	defaultEgressMu       sync.RWMutex
+	defaultEgressDetectMu sync.Mutex
+	defaultEgressIndex    uint32
+	defaultEgressName     string
+	defaultEgressErr      error
+	defaultEgressDone     bool
+	defaultEgress6Index   uint32
+	defaultEgress6Name    string
+	defaultEgress6Err     error
 )
+
+type defaultEgressSnapshot struct {
+	index4 uint32
+	name4  string
+	err4   error
+	index6 uint32
+	name6  string
+	err6   error
+}
+
+// detectAndCacheDefaultEgress serializes detection and refresh. The separate
+// detection mutex prevents a slow startup probe from publishing after a newer
+// network-change refresh. Marking the cache incomplete before a forced probe
+// also makes concurrent readers wait for that refresh instead of observing the
+// old interface while the new one is being detected.
+func detectAndCacheDefaultEgress(force bool, detect func() defaultEgressSnapshot) (defaultEgressSnapshot, bool) {
+	defaultEgressDetectMu.Lock()
+	defer defaultEgressDetectMu.Unlock()
+
+	defaultEgressMu.Lock()
+	if defaultEgressDone && !force {
+		snapshot := currentDefaultEgressSnapshotLocked()
+		defaultEgressMu.Unlock()
+		return snapshot, false
+	}
+	if force {
+		defaultEgressDone = false
+	}
+	defaultEgressMu.Unlock()
+
+	snapshot := detect()
+	defaultEgressMu.Lock()
+	defaultEgressIndex = snapshot.index4
+	defaultEgressName = snapshot.name4
+	defaultEgressErr = snapshot.err4
+	defaultEgress6Index = snapshot.index6
+	defaultEgress6Name = snapshot.name6
+	defaultEgress6Err = snapshot.err6
+	defaultEgressDone = true
+	defaultEgressMu.Unlock()
+	return snapshot, true
+}
+
+// currentDefaultEgressSnapshotLocked copies the cache. The caller must hold
+// defaultEgressMu for reading or writing.
+func currentDefaultEgressSnapshotLocked() defaultEgressSnapshot {
+	return defaultEgressSnapshot{
+		index4: defaultEgressIndex, name4: defaultEgressName, err4: defaultEgressErr,
+		index6: defaultEgress6Index, name6: defaultEgress6Name, err6: defaultEgress6Err,
+	}
+}
+
+func probeDefaultEgressSnapshot() defaultEgressSnapshot {
+	idx, name, err := detectDefaultEgressLocked()
+	idx6, name6, err6 := detectDefaultRouteInterface6()
+	if err6 != nil || idx6 == 0 {
+		idx6, name6, err6 = getPrimaryPhysicalInterface6()
+	}
+	return defaultEgressSnapshot{index4: idx, name4: name, err4: err, index6: idx6, name6: name6, err6: err6}
+}
+
+// logDefaultEgressSnapshot reports the result of a completed detection.
+func logDefaultEgressSnapshot(snapshot defaultEgressSnapshot) {
+	if snapshot.err4 != nil {
+		if runtime.GOOS == "android" {
+			protectLog.Debug("default egress interface detection skipped on Android (sockets protected via VpnService): %v", snapshot.err4)
+		} else {
+			protectLog.Warn("failed to detect default egress interface: %v (P2P sockets may loop into the TAP tunnel under Exit Node)", snapshot.err4)
+		}
+	} else {
+		protectLog.Info("default IPv4 egress interface detected: %s (ifIndex %d)", snapshot.name4, snapshot.index4)
+	}
+	if snapshot.err6 != nil {
+		protectLog.Warn("failed to detect IPv6 egress interface: %v", snapshot.err6)
+	} else {
+		protectLog.Info("default IPv6 egress interface detected: %s (ifIndex %d)", snapshot.name6, snapshot.index6)
+	}
+}
 
 // DetectDefaultEgressInterface probes and caches the physical interface that
 // owns the system default route. It must be called once during node startup,
@@ -43,41 +122,9 @@ var (
 // before any Exit Node default route is installed. Subsequent calls are cheap
 // no-ops once detection has completed.
 func DetectDefaultEgressInterface() {
-	defaultEgressMu.Lock()
-	if defaultEgressDone {
-		defaultEgressMu.Unlock()
-		return
-	}
-	defaultEgressMu.Unlock()
-
-	idx, name, err := detectDefaultEgressLocked()
-	idx6, name6, err6 := detectDefaultRouteInterface6()
-	if err6 != nil || idx6 == 0 {
-		idx6, name6, err6 = getPrimaryPhysicalInterface6()
-	}
-	defaultEgressMu.Lock()
-	defaultEgressIndex = idx
-	defaultEgressName = name
-	defaultEgressErr = err
-	defaultEgress6Index = idx6
-	defaultEgress6Name = name6
-	defaultEgress6Err = err6
-	defaultEgressDone = true
-	defaultEgressMu.Unlock()
-
-	if err != nil {
-		if runtime.GOOS == "android" {
-			protectLog.Debug("default egress interface detection skipped on Android (sockets protected via VpnService): %v", err)
-		} else {
-			protectLog.Warn("failed to detect default egress interface at startup: %v (P2P sockets may loop into the TAP tunnel under Exit Node)", err)
-		}
-	} else {
-		protectLog.Info("default IPv4 egress interface detected at startup: %s (ifIndex %d)", name, idx)
-	}
-	if err6 != nil {
-		protectLog.Warn("failed to detect IPv6 egress interface at startup: %v", err6)
-	} else {
-		protectLog.Info("default IPv6 egress interface detected at startup: %s (ifIndex %d)", name6, idx6)
+	snapshot, detected := detectAndCacheDefaultEgress(false, probeDefaultEgressSnapshot)
+	if detected {
+		logDefaultEgressSnapshot(snapshot)
 	}
 }
 
@@ -127,13 +174,8 @@ func GetDefaultEgressInterface() (index uint32, name string, err error) {
 // their original binding until libp2p reconnects them; this is the inherent trade-off
 // of IP_UNICAST_IF (socket-level, not route-level like the /32 host route it replaces).
 func RefreshDefaultEgressInterface() {
-	defaultEgressMu.Lock()
-	defaultEgressDone = false
-	defaultEgress6Index = 0
-	defaultEgress6Name = ""
-	defaultEgress6Err = nil
-	defaultEgressMu.Unlock()
-	DetectDefaultEgressInterface()
+	snapshot, _ := detectAndCacheDefaultEgress(true, probeDefaultEgressSnapshot)
+	logDefaultEgressSnapshot(snapshot)
 }
 
 // detectDefaultEgressLocked picks the interface that carries the default route.
