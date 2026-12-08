@@ -189,20 +189,25 @@ func adaptiveRebindInterval(stableCycles int) time.Duration {
 
 // stunBindOnceChecked runs a STUN bind cycle and reports whether addresses changed.
 func (n *Node) stunBindOnceChecked(ctx context.Context) bool {
-	prevUDP := getSTUNReflexiveAddrs()
-	prevTCP := getTCPStunReflexiveAddrs()
-
+	prevUDP, prevTCP, prevNAT := getSTUNReflexiveAddrs(), getTCPStunReflexiveAddrs(), getNATType()
 	if err := n.stunBindOnce(ctx); err != nil {
 		log.Debug("STUN binder periodic bind failed: %v", err)
 		return false
 	}
+	return n.publishSTUNAddressChanges(prevUDP, prevTCP, prevNAT)
+}
 
-	// Compare before/after to detect changes.
-	newUDP := getSTUNReflexiveAddrs()
-	newTCP := getTCPStunReflexiveAddrs()
-	changed := !equalAddrs(prevUDP, newUDP) || !equalAddrs(prevTCP, newTCP)
+// publishSTUNAddressChanges republishes the node's current dialable endpoint
+// set through peek-map whenever the STUN address set or NAT classification
+// changes. AddrsFactory reads these values dynamically, and PeekMapNodeInfo
+// carries Host.Addrs(), so peers can replace stale public candidates promptly
+// instead of waiting for the 60s periodic announcement.
+func (n *Node) publishSTUNAddressChanges(prevUDP, prevTCP []multiaddr.Multiaddr, prevNAT int32) bool {
+	changed := !equalAddrs(prevUDP, getSTUNReflexiveAddrs()) ||
+		!equalAddrs(prevTCP, getTCPStunReflexiveAddrs()) || prevNAT != getNATType()
 	if changed {
-		log.Info("STUN addresses changed — rebind interval will shrink to 30s")
+		log.Info("STUN endpoint state changed — republishing peer addresses")
+		go n.publishPeekMapSelf()
 	}
 	return changed
 }
