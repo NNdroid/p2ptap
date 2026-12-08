@@ -159,6 +159,14 @@ func TestFilterRecentlyFailedAddrs(t *testing.T) {
 		t.Fatalf("all-marked set must fall back to the full set: got %d", len(got))
 	}
 
+	// A circuit address must not hide the fact that every direct candidate
+	// was filtered: otherwise ForceDirectDial receives only /p2p-circuit and
+	// the peer is locked out of direct retries for the entire failure TTL.
+	got = n.filterRecentlyFailedAddrs(p, []ma.Multiaddr{direct, circuit})
+	if len(got) != 2 || got[0].String() != direct.String() {
+		t.Fatalf("when every direct address is recently failed, restore direct+circuit candidates; got %v", got)
+	}
+
 	// Clearing (success, rediscovery) re-admits everything.
 	n.clearDialFailedAddrs(p)
 	if got := n.filterRecentlyFailedAddrs(p, []ma.Multiaddr{direct, circuit}); len(got) != 2 {
