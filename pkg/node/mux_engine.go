@@ -47,19 +47,8 @@ type muxEngine struct {
 	// rate is an unbounded CPU budget handed to any connected peer.
 	inflightDataFrames atomic.Int64
 
-	// dataJobs + dataPoolOnce are the bounded worker pool that replaced the
-	// per-frame `go handleDataMuxX(...)` fan-out. A goroutine per frame cost a
-	// fresh stack + scheduler entry per frame and could spike to
-	// muxInflightDataFramesMax concurrent handlers; the pool keeps the same
-	// inflight budget with muxDataFrameWorkerCount reusable goroutines and a
-	// bounded FIFO queue. Handlers are self-contained (own recover, own
-	// inflight decrement) and never write to the stream, so they are safe to
-	// run on pooled workers.
-	dataJobs       chan muxDataJob
-	dataPoolOnce   sync.Once
-	dataPoolMu     sync.Mutex
-	dataPoolClosed bool
-	dataPoolWG     sync.WaitGroup
+	// Data frames are processed synchronously by each stream reader to
+	// preserve wire order. Independent streams run concurrently.
 }
 
 // muxDataFrameWorkerCount sizes the data-frame pool. The pipeline is mostly
@@ -87,82 +76,6 @@ const muxDataFrameQueueDepth = 256
 // label/path are the connection's transport label and RemoteMultiaddr render,
 // computed ONCE per stream in the read loop: the old per-frame render re-walked
 // the multiaddr for a value that is immutable per connection.
-type muxDataJob struct {
-	kind  byte
-	s     network.Stream
-	from  peer.ID
-	frame []byte
-	label string
-	path  string
-}
-
-// submitDataFrame queues one job, spawning the pool on first use. Returns
-// false when the queue is full (caller drops the frame and releases its
-// inflight slot).
-func (e *muxEngine) submitDataFrame(job muxDataJob) bool {
-	if e == nil {
-		return false
-	}
-	// Serialize lazy startup/submission against shutdown. Sending is
-	// non-blocking, so this lifecycle lock cannot park a stream reader.
-	e.dataPoolMu.Lock()
-	defer e.dataPoolMu.Unlock()
-	if e.dataPoolClosed {
-		return false
-	}
-	e.dataPoolOnce.Do(func() {
-		e.dataJobs = make(chan muxDataJob, muxDataFrameQueueDepth)
-		for i := 0; i < muxDataFrameWorkerCount(); i++ {
-			e.dataPoolWG.Add(1)
-			go func() {
-				defer e.dataPoolWG.Done()
-				e.runDataWorker()
-			}()
-		}
-	})
-	select {
-	case e.dataJobs <- job:
-		return true
-	default:
-		return false
-	}
-}
-
-// CloseDataWorkers rejects new work, drains accepted jobs and waits for every
-// worker to exit. Node.Close calls this after invalidating mux streams.
-func (e *muxEngine) CloseDataWorkers() {
-	if e == nil {
-		return
-	}
-	e.dataPoolMu.Lock()
-	if !e.dataPoolClosed {
-		e.dataPoolClosed = true
-		if e.dataJobs != nil {
-			close(e.dataJobs)
-		}
-	}
-	e.dataPoolMu.Unlock()
-	e.dataPoolWG.Wait()
-}
-
-// runDataWorker drains the data-job queue. The workers live for the engine's
-// lifetime; each job's handler decrements the inflight counter exactly once.
-func (e *muxEngine) runDataWorker() {
-	for job := range e.dataJobs {
-		inflight := &e.inflightDataFrames
-		switch job.kind {
-		case mux.KindVTP:
-			e.node.handleDataMuxVTP(job.s, job.from, job.frame, job.label, job.path, inflight)
-		case mux.KindRelay:
-			e.node.handleDataMuxRelay(job.s, job.from, job.frame, inflight)
-		case mux.KindBootRelay:
-			e.node.handleDataMuxBootRelay(job.s, job.from, job.frame, inflight)
-		default:
-			inflight.Add(-1)
-		}
-	}
-}
-
 // muxInflightStreamsMax caps concurrent inbound mux streams per node. Well
 // above any plausible mesh size (streams are per connection, not per frame);
 // a refusal above it costs an attacker a reset rather than a pinned buffer.
@@ -555,35 +468,27 @@ func (e *muxEngine) handleDataStream(s network.Stream) {
 			return
 		}
 
-		// The legacy handleStream/handleRelayStream process frames serially in
-		// this one goroutine, which is itself the backpressure. Forking per
-		// frame removes it, so cap the fan-out: without this, any connected
-		// peer can convert frame rate straight into handler-goroutine rate,
-		// each running the full decrypt → dedup → ACL → MAC-learn → TAP path.
+		// A data stream is an ordered byte stream. VTP fragments must reach
+		// the reassembler in the exact order they were written; dispatching
+		// successive frames to independent workers can reorder them before
+		// rxReorder/fragRX sees them. Process synchronously on this reader
+		// goroutine. Independent streams already have independent readers, so
+		// peers retain parallelism without per-frame goroutine fan-out.
 		if e.inflightDataFrames.Add(1) > muxInflightDataFramesMax {
 			e.inflightDataFrames.Add(-1)
 			if log.IsDebug() {
-				log.Debug("mux data: frame fan-out cap (%d) reached; dropping frame from %s", muxInflightDataFramesMax, from.ShortString())
+				log.Debug("mux data: active frame cap (%d) reached; dropping frame from %s", muxInflightDataFramesMax, from.ShortString())
 			}
 			continue
 		}
-
+		frame := append([]byte(nil), payload...)
 		switch kind {
-		case mux.KindVTP, mux.KindRelay, mux.KindBootRelay:
-			// Copy the payload out of the reader's scratch buffer and hand it
-			// to the bounded worker pool (replaces the per-frame goroutine:
-			// see the dataJobs field comment). The copy is unchanged — the
-			// scratch is reused by the next ReadDataFrame.
-			frame := append([]byte(nil), payload...)
-			if !e.submitDataFrame(muxDataJob{kind: kind, s: s, from: from, frame: frame, label: connLabel, path: connPath}) {
-				// Queue full: release the inflight slot the gate above took,
-				// same drop contract as the old fan-out cap.
-				e.inflightDataFrames.Add(-1)
-				if log.IsDebug() {
-					log.Debug("mux data: worker pool queue full (%d); dropping %d-byte frame from %s",
-						muxDataFrameQueueDepth, len(frame), from.ShortString())
-				}
-			}
+		case mux.KindVTP:
+			e.node.handleDataMuxVTP(s, from, frame, connLabel, connPath, &e.inflightDataFrames)
+		case mux.KindRelay:
+			e.node.handleDataMuxRelay(s, from, frame, &e.inflightDataFrames)
+		case mux.KindBootRelay:
+			e.node.handleDataMuxBootRelay(s, from, frame, &e.inflightDataFrames)
 		default:
 			e.inflightDataFrames.Add(-1)
 			log.Warn("mux data: unknown kind %d from %s", kind, from.ShortString())
