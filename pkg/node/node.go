@@ -244,6 +244,10 @@ type Node struct {
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	wg                   sync.WaitGroup
+	// dhtBootstrapOnce ensures the routing table is bootstrapped exactly once,
+	// after Start has connected at least one configured bootstrap/static peer.
+	dhtBootstrapOnce sync.Once
+
 	// closeOnce makes Close idempotent; it can be invoked from the signal
 	// handler, the tray UI and the web shutdown endpoint concurrently.
 	closeOnce sync.Once
@@ -2055,23 +2059,13 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		)
 	}
 
-	// Initialize Kademlia DHT for Peer discovery
+	// Initialize Kademlia DHT for peer discovery. Bootstrap is deliberately
+	// deferred until Start has connected a configured bootstrap/static peer;
+	// running it here guarantees an empty routing table and blocks construction
+	// for several seconds without making progress.
 	kdht, err := dht.New(h)
 	if err != nil {
 		log.Warn("DHT init error: %v", err)
-	} else {
-		// Retry bootstrap with exponential backoff: the first attempt often fails
-		// because bootstrap peers haven't been connected yet (DialRanker needs time).
-		// libp2p's Bootstrap() returns an error if it can't reach any bootstrap peer,
-		// but subsequent attempts succeed once connections are established.
-		bootstrapCtx, bootstrapCancel := context.WithTimeout(ctx, 30*time.Second)
-		defer bootstrapCancel()
-		bootstrapErr := retryBootstrap(bootstrapCtx, kdht)
-		if bootstrapErr != nil {
-			log.Warn("DHT bootstrap failed after retries: %v (discovery will still work via mDNS/static peers)", bootstrapErr)
-		} else {
-			log.Info("DHT bootstrapped successfully")
-		}
 	}
 
 	// Initialize mDNS LAN Auto-Discovery if enabled
@@ -3299,6 +3293,14 @@ func (n *Node) Start() {
 			n.Host.Peerstore().AddAddrs(info.ID, info.Addrs, peerstore.PermanentAddrTTL)
 			go n.connectWithRetry(*info, "static", 5*time.Second, 10)
 		}
+	}
+
+	// Wait for a configured discovery peer to connect before starting DHT
+	// bootstrap. This keeps construction non-blocking and avoids bootstrapping
+	// against an empty routing table.
+	if n.DHT != nil {
+		n.wg.Add(1)
+		go n.bootstrapDHTAfterConfiguredPeer()
 	}
 
 	// Start TAP Read Pipeline Goroutine
