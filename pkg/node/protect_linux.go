@@ -53,7 +53,7 @@ func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
 		// detected at process startup (before any Exit Node default route
 		// hijacked the TAP device), so P2P sockets still bind away from the
 		// tunnel even after the TAP becomes the default gateway.
-		_, name, err := GetDefaultEgressInterfaceForAddress(address)
+		_, name, err := getDefaultEgressInterfaceForAddress(address)
 		if err != nil || name == "" {
 			return nil
 		}
