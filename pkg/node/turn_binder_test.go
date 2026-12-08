@@ -1,7 +1,12 @@
 package node
 
 import (
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/multiformats/go-multiaddr"
 )
 
 // TestUsableTURNServersSplitsOnCredentials is the regression test for
@@ -92,4 +97,62 @@ func TestHasTURNCredentials(t *testing.T) {
 			t.Errorf("hasTURNCredentials(%q) = %v, want %v", input, got, want)
 		}
 	}
+}
+
+
+type turnStateTestPacketConn struct {
+	closed atomic.Bool
+}
+
+func (c *turnStateTestPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, net.ErrClosed
+}
+func (c *turnStateTestPacketConn) WriteTo([]byte, net.Addr) (int, error) {
+	if c.closed.Load() { return 0, net.ErrClosed }
+	return 0, nil
+}
+func (c *turnStateTestPacketConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+func (c *turnStateTestPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 40000}
+}
+func (c *turnStateTestPacketConn) SetDeadline(time.Time) error { return nil }
+func (c *turnStateTestPacketConn) SetReadDeadline(time.Time) error { return nil }
+func (c *turnStateTestPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestNodeTURNStateIsIsolated(t *testing.T) {
+	a, b := newNodeTURNState(), newNodeTURNState()
+	addr, err := multiaddr.NewMultiaddr("/ip4/198.51.100.10/udp/50000/quic-v1")
+	if err != nil { t.Fatal(err) }
+	connA := &turnStateTestPacketConn{}
+	connB := &turnStateTestPacketConn{}
+	keyA, keyB := "198.51.100.10:50000", "198.51.100.11:50001"
+
+	a.setRelayAddrs([]multiaddr.Multiaddr{addr})
+	a.addRelayConn(keyA, connA)
+	b.addRelayConn(keyB, connB)
+
+	if got := b.getRelayAddrs(); len(got) != 0 {
+		t.Fatalf("node B inherited node A relay addresses: %v", got)
+	}
+	if _, ok := b.getRelayConn(keyA); ok {
+		t.Fatal("node B can see node A relay PacketConn")
+	}
+	if got, ok := a.getRelayConn(keyA); !ok || got != connA {
+		t.Fatal("node A lost its own relay PacketConn")
+	}
+
+	a.closeAll()
+	if !connA.closed.Load() {
+		t.Fatal("closing node A did not close its relay PacketConn")
+	}
+	if connB.closed.Load() {
+		t.Fatal("closing node A closed node B relay PacketConn")
+	}
+	if _, ok := b.getRelayConn(keyB); !ok {
+		t.Fatal("node B lost its relay PacketConn after node A shutdown")
+	}
+	b.closeAll()
 }
