@@ -1,6 +1,9 @@
 package node
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestGetDefaultEgressInterfaceForAddressSelectsFamily(t *testing.T) {
 	defaultEgressMu.Lock()
@@ -52,4 +55,4 @@ func TestGetDefaultEgressInterfaceForAddressDoesNotUseIPv4ForIPv6(t *testing.T) 
 	}
 }
 
-var errNoIPv6EgressForTest = testing.ErrNotExist
+var errNoIPv6EgressForTest = errors.New("no IPv6 egress")
