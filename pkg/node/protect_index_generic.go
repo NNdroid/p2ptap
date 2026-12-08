@@ -65,3 +65,23 @@ func getPrimaryPhysicalInterface() (index uint32, name string, err error) {
 	}
 	return 0, "", net.InvalidAddrError("no physical active IPv4 interface found")
 }
+
+// getPrimaryPhysicalInterface6 finds an active non-virtual interface with a
+// global IPv6 address. It intentionally does not require IPv4 connectivity.
+func getPrimaryPhysicalInterface6() (uint32, string, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil { return 0, "", err }
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || isVirtualInterface(iface.Name) { continue }
+		addrs, err := iface.Addrs()
+		if err != nil { continue }
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok { continue }
+			ip := ipNet.IP
+			if ip.To4() != nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || !ip.IsGlobalUnicast() { continue }
+			return uint32(iface.Index), iface.Name, nil
+		}
+	}
+	return 0, "", net.InvalidAddrError("no physical active global IPv6 interface found")
+}

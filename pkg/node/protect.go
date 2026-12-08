@@ -32,6 +32,9 @@ var (
 	defaultEgressName  string
 	defaultEgressErr   error
 	defaultEgressDone  bool
+	defaultEgress6Index uint32
+	defaultEgress6Name string
+	defaultEgress6Err error
 )
 
 // DetectDefaultEgressInterface probes and caches the physical interface that
@@ -48,10 +51,17 @@ func DetectDefaultEgressInterface() {
 	defaultEgressMu.Unlock()
 
 	idx, name, err := detectDefaultEgressLocked()
+	idx6, name6, err6 := detectDefaultRouteInterface6()
+	if err6 != nil || idx6 == 0 {
+		idx6, name6, err6 = getPrimaryPhysicalInterface6()
+	}
 	defaultEgressMu.Lock()
 	defaultEgressIndex = idx
 	defaultEgressName = name
 	defaultEgressErr = err
+	defaultEgress6Index = idx6
+	defaultEgress6Name = name6
+	defaultEgress6Err = err6
 	defaultEgressDone = true
 	defaultEgressMu.Unlock()
 
@@ -62,12 +72,38 @@ func DetectDefaultEgressInterface() {
 			protectLog.Warn("failed to detect default egress interface at startup: %v (P2P sockets may loop into the TAP tunnel under Exit Node)", err)
 		}
 	} else {
-		protectLog.Info("default egress interface detected at startup: %s (ifIndex %d)", name, idx)
+		protectLog.Info("default IPv4 egress interface detected at startup: %s (ifIndex %d)", name, idx)
+	}
+	if err6 != nil {
+		protectLog.Warn("failed to detect IPv6 egress interface at startup: %v", err6)
+	} else {
+		protectLog.Info("default IPv6 egress interface detected at startup: %s (ifIndex %d)", name6, idx6)
 	}
 }
 
 // GetDefaultEgressInterface returns the cached default egress interface. If
 // startup detection never ran, it triggers a (best-effort) detection now.
+// GetDefaultEgressInterfaceForAddress returns the cached physical egress
+// interface for the address family used by address. IPv4 callers should keep
+// using GetDefaultEgressInterface for backwards compatibility.
+func GetDefaultEgressInterfaceForAddress(address string) (index uint32, name string, err error) {
+	host, _, splitErr := net.SplitHostPort(address)
+	if splitErr != nil { host = address }
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() != nil { return GetDefaultEgressInterface() }
+	defaultEgressMu.RLock()
+	if defaultEgressDone {
+		idx, n, e := defaultEgress6Index, defaultEgress6Name, defaultEgress6Err
+		defaultEgressMu.RUnlock()
+		return idx, n, e
+	}
+	defaultEgressMu.RUnlock()
+	DetectDefaultEgressInterface()
+	defaultEgressMu.RLock()
+	defer defaultEgressMu.RUnlock()
+	return defaultEgress6Index, defaultEgress6Name, defaultEgress6Err
+}
+
 func GetDefaultEgressInterface() (index uint32, name string, err error) {
 	defaultEgressMu.RLock()
 	if defaultEgressDone {
@@ -90,6 +126,9 @@ func GetDefaultEgressInterface() (index uint32, name string, err error) {
 func RefreshDefaultEgressInterface() {
 	defaultEgressMu.Lock()
 	defaultEgressDone = false
+	defaultEgress6Index = 0
+	defaultEgress6Name = ""
+	defaultEgress6Err = nil
 	defaultEgressMu.Unlock()
 	DetectDefaultEgressInterface()
 }
@@ -329,7 +368,7 @@ func dialInterfaceForAddress(address string) string {
 			}
 		}
 	}
-	if _, name, err := GetDefaultEgressInterface(); err == nil {
+	if _, name, err := GetDefaultEgressInterfaceForAddress(net.JoinHostPort(host, port)); err == nil {
 		return name
 	}
 	return ""
@@ -363,7 +402,7 @@ func listenerInterfaceForAddress(address string) string {
 		}
 		// Concrete IP but not owned by any local interface: fall through.
 	}
-	if _, name, err := GetDefaultEgressInterface(); err == nil && name != "" {
+	if _, name, err := GetDefaultEgressInterfaceForAddress(address); err == nil && name != "" {
 		return name
 	}
 	return ""

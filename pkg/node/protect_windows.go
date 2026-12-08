@@ -91,7 +91,7 @@ func protectSocketOS(fd uintptr, wanIfName, network, targetAddress string) error
 	}
 	if idx == 0 {
 		var err error
-		idx, name, err = GetDefaultEgressInterface()
+		idx, name, err = GetDefaultEgressInterfaceForAddress(targetAddress)
 		if err != nil || idx == 0 {
 			// No usable physical egress: socket-level protection is unavailable.
 			// Do NOT fail the dial — the route table may still capture traffic,
@@ -226,4 +226,55 @@ func luidToFriendlyName(luid winipcfg.LUID) string {
 		}
 	}
 	return ""
+}
+
+// getPrimaryPhysicalInterface6 selects an active physical adapter with a
+// global IPv6 unicast address; it is the fallback when no IPv6 default route
+// can be read (for example during early startup).
+func getPrimaryPhysicalInterface6() (uint32, string, error) {
+	adapters, err := winipcfg.GetAdaptersAddresses(windows.AF_UNSPEC, winipcfg.GAAFlagDefault)
+	if err != nil { return 0, "", fmt.Errorf("GetAdaptersAddresses: %w", err) }
+	for _, a := range adapters {
+		if a.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK || a.OperStatus != winipcfg.IfOperStatusUp { continue }
+		if a.IfType != windows.IF_TYPE_ETHERNET_CSMACD && a.IfType != windows.IF_TYPE_IEEE80211 { continue }
+		if isVirtualInterface(a.FriendlyName()) { continue }
+		for ua := a.FirstUnicastAddress; ua != nil; ua = ua.Next {
+			raw := ua.Address.Sockaddr
+			if raw == nil { continue }
+			in6 := (*windows.RawSockaddrInet6)(unsafe.Pointer(raw))
+			if in6.Family != windows.AF_INET6 { continue }
+			ip := net.IP(in6.Addr[:])
+			if ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast() {
+				return a.IfIndex, a.FriendlyName(), nil
+			}
+		}
+	}
+	return 0, "", net.InvalidAddrError("no physical active global IPv6 interface found")
+}
+
+// detectDefaultRouteInterface6 resolves the lowest-metric physical ::/0 route.
+func detectDefaultRouteInterface6() (uint32, string, error) {
+	routes, err := winipcfg.GetIPForwardTable2(winipcfg.AddressFamily(windows.AF_INET6))
+	if err != nil { return 0, "", fmt.Errorf("GetIPForwardTable2 IPv6: %w", err) }
+	adapters, err := winipcfg.GetAdaptersAddresses(windows.AF_UNSPEC, winipcfg.GAAFlagDefault)
+	if err != nil { return 0, "", fmt.Errorf("GetAdaptersAddresses: %w", err) }
+	var bestIndex uint32
+	var bestName string
+	var bestMetric uint32
+	found := false
+	for _, r := range routes {
+		prefix := r.DestinationPrefix.Prefix()
+		if !prefix.IsValid() || prefix.Bits() != 0 || !prefix.Addr().Is6() { continue }
+		for _, a := range adapters {
+			if a.LUID != r.InterfaceLUID || a.OperStatus != winipcfg.IfOperStatusUp ||
+				isVirtualInterface(a.FriendlyName()) || isVirtualInterface(a.Description()) { continue }
+			metric := r.Metric + a.Ipv6Metric
+			if !found || metric < bestMetric {
+				found, bestMetric = true, metric
+				bestIndex, bestName = uint32(a.IfIndex), a.FriendlyName()
+			}
+		}
+	}
+	if !found { return 0, "", net.InvalidAddrError("no physical IPv6 ::/0 default route found") }
+	return bestIndex, bestName, nil
 }

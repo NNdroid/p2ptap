@@ -41,7 +41,7 @@ func protectSocketOS(fd uintptr, wanIfName, network, address string) error {
 		}
 	}
 	if ifIndex == 0 {
-		ifIndex, _, _ = GetDefaultEgressInterface()
+		ifIndex, _, _ = GetDefaultEgressInterfaceForAddress(address)
 	}
 	if ifIndex == 0 {
 		return nil
@@ -77,4 +77,22 @@ func bindBoundIf(fd uintptr, ifIndex uint32, ipv6 bool) error {
 			map[bool]string{true: "IPV6_BOUND_IF", false: "IP_BOUND_IF"}[ipv6], ifIndex, err)
 	}
 	return nil
+}
+
+// detectDefaultRouteInterface6 asks the kernel for the IPv6 default route.
+// Keeping this separate from the IPv4 query matters on multi-homed hosts.
+func detectDefaultRouteInterface6() (uint32, string, error) {
+	out, err := exec.Command("route", "-n", "get", "-inet6", "default").CombinedOutput()
+	if err != nil { return 0, "", fmt.Errorf("route get IPv6 default: %w: %s", err, strings.TrimSpace(string(out))) }
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "interface: ") {
+			name := strings.TrimSpace(strings.TrimPrefix(line, "interface: "))
+			if isVirtualInterface(name) { return 0, "", net.InvalidAddrError("IPv6 default route uses a virtual interface") }
+			iface, lookupErr := net.InterfaceByName(name)
+			if lookupErr != nil { return 0, "", lookupErr }
+			return uint32(iface.Index), name, nil
+		}
+	}
+	return 0, "", net.InvalidAddrError("no IPv6 default route interface found")
 }
