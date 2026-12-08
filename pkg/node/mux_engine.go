@@ -454,14 +454,15 @@ func (e *muxEngine) handleDataStream(s network.Stream) {
 			}
 			continue
 		}
-		frame := append([]byte(nil), payload...)
+		// The reader does not reuse buf until this synchronous handler
+		// returns, so payload can be consumed without a per-frame copy.
 		switch kind {
 		case mux.KindVTP:
-			e.node.handleDataMuxVTP(s, from, frame, connLabel, connPath, &e.inflightDataFrames)
+			e.node.handleDataMuxVTP(s, from, payload, connLabel, connPath, &e.inflightDataFrames)
 		case mux.KindRelay:
-			e.node.handleDataMuxRelay(s, from, frame, &e.inflightDataFrames)
+			e.node.handleDataMuxRelay(s, from, payload, &e.inflightDataFrames)
 		case mux.KindBootRelay:
-			e.node.handleDataMuxBootRelay(s, from, frame, &e.inflightDataFrames)
+			e.node.handleDataMuxBootRelay(s, from, payload, &e.inflightDataFrames)
 		default:
 			e.inflightDataFrames.Add(-1)
 			log.Warn("mux data: unknown kind %d from %s", kind, from.ShortString())
