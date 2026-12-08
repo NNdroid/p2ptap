@@ -441,16 +441,11 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// Register new listeners before retiring old ones so a successful
 		// reallocation does not create an avoidable inbound-reachability gap.
 		oldAddrs := getTURNRelayAddrs()
-		oldSet := make(map[string]bool, len(oldAddrs))
-		for _, ma := range oldAddrs {
-			oldSet[ma.String()] = true
-		}
 		newSet := make(map[string]bool, len(discovered))
 		for _, ma := range discovered {
 			newSet[ma.String()] = true
-			if oldSet[ma.String()] {
-				continue
-			}
+			// allocateTURNRelay closes an old listener first when the same
+			// relay endpoint is reallocated onto a replacement PacketConn.
 			if err := n.Host.Network().Listen(ma); err != nil {
 				log.Debug("Failed to add TURN relay listener %s: %v", ma.String(), err)
 			} else {
@@ -645,6 +640,15 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 	}
 
 	log.Info("TURN relay allocated: %s (relay=%s)", ma.String(), relayAddrStr)
+
+	// If this allocation reuses the previous relayed endpoint, detach its
+	// listener before replacing the PacketConn stored behind that endpoint.
+	// Otherwise libp2p could retain a listener bound to the old closed socket.
+	if _, exists := getTURNRelayConn(relayAddrStr); exists {
+		if err := n.Host.Network().ListenClose(ma); err != nil {
+			log.Debug("Failed to rotate existing TURN listener %s: %v", ma.String(), err)
+		}
+	}
 
 	// Store connection for OverrideListenUDP using "ip:port" key format
 	// matching laddr.String() in the OverrideListenUDP callback
