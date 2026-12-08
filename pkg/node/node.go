@@ -78,7 +78,6 @@ type Node struct {
 	Host   host.Host
 	DHT       *dht.IpfsDHT
 	Config    *config.Config
-	turnState *nodeTURNState
 	// configPtr is the atomically-swappable configuration snapshot that the
 	// data plane reads through n.config(). Hot-reload publishes a fresh
 	// *config.Config here; the exported Config field stays on the immutable
@@ -274,6 +273,7 @@ type Node struct {
 	// ACL hit/drop counters — see acl_stats.go. nil when the firewall is
 	// disabled (NewNodeWithTAP always initialises one for consistency, but
 	// tests / future callers may opt out).
+	turnState *nodeTURNState
 	aclStats *ACLStats
 
 	// Protect against rapid transport churn: tracks whether we saw a direct
@@ -1572,12 +1572,12 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// is why the WebRTC ICE server list can be hot-reloaded.
 	cfgSnapshot := new(atomic.Pointer[config.Config])
 	cfgSnapshot.Store(cfg)
+	// TURN allocations, permissions and relay sockets are owned by this Node.
+	turnState := newNodeTURNState()
 	// Seed the advertised-subnet cache alongside the config snapshot it is
 	// derived from, so the first data-plane frame takes the cached path.
 	advertisedNetsSlot := new(atomic.Pointer[advertisedNetsCache])
 	advertisedNetsSlot.Store(&advertisedNetsCache{cfg: cfg, nets: parseAdvertisedSubnets(cfg.AdvertisedSubnets)})
-	// TURN allocations, permissions and relay sockets are owned by this Node.
-	turnState := newNodeTURNState()
 
 	opts := []libp2p.Option{
 		libp2p.Muxer("/yamux/1.0.0", &yamuxOpt),
@@ -2148,7 +2148,6 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 
 	node := &Node{
 		Host:                 h,
-		turnState:            turnState,
 		DHT:                  kdht,
 		Config:               cfg,
 		configPtr:            cfgSnapshot,
@@ -2177,6 +2176,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		peerRTT:              make(map[peer.ID]*peerRTTState),
 		tapICMPEchoPending:   make(map[tapICMPEchoKey]time.Time),
 		directConnected:      make(map[peer.ID]bool),
+ 		turnState:            turnState,
 		aclStats:             newACLStats(),
 		dispatchCh:           make(chan dispatchTask, 16384), // 16K frames: EPOLLET edge-triggered drain needs larger headroom
 		relayFallbackSem:     make(chan struct{}, 8),         // bounds concurrent relay fallback goroutines
