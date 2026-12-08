@@ -303,3 +303,27 @@ func TestNodeTURNStateClosesRelayBeforeControlSocket(t *testing.T) {
 		t.Fatal("TURN relay and control sockets were not both closed")
 	}
 }
+
+
+func TestIsTURNPeerPublicIPFiltersOverlayAndPrivateRanges(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{ip: "8.8.8.8", want: true},
+		{ip: "2606:4700:4700::1111", want: true},
+		{ip: "192.168.1.10", want: false},
+		{ip: "10.0.0.10", want: false},
+		{ip: "100.64.1.10", want: false},
+		{ip: "100.127.255.254", want: false},
+		{ip: "127.0.0.1", want: false},
+		{ip: "169.254.1.1", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.ip, func(t *testing.T) {
+			if got := isTURNPeerPublicIP(net.ParseIP(tc.ip)); got != tc.want {
+				t.Fatalf("isTURNPeerPublicIP(%s) = %v, want %v", tc.ip, got, tc.want)
+			}
+		})
+	}
+}
