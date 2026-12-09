@@ -109,3 +109,43 @@ func TestListenerInterfaceForAddressSkipsLoopback(t *testing.T) {
 		}
 	}
 }
+
+
+// TestSocketProtectionOverlayMatcherIsNodeScoped verifies that two Nodes with
+// different TAP prefixes keep independent socket-protection decisions even
+// when the legacy package-global overlay snapshot is changed.
+func TestSocketProtectionOverlayMatcherIsNodeScoped(t *testing.T) {
+	previous := overlayCIDRs.Load()
+	defer overlayCIDRs.Store(previous)
+
+	nodeA := overlayCIDRMatcher("10.77.0.0/24", "fd42:77::/64")
+	nodeB := overlayCIDRMatcher("10.88.0.0/24", "fd42:88::/64")
+
+	// Simulate constructing Node B after Node A. The compatibility snapshot
+	// now describes B, but A's already-created socket hook must stay scoped
+	// to A's immutable configuration.
+	setOverlayCIDRs("10.88.0.0/24", "fd42:88::/64")
+
+	cases := []struct {
+		name string
+		match func(string) bool
+		addr string
+		wantProtect bool
+	}{
+		{name: "A IPv4 overlay", match: nodeA, addr: "10.77.0.9:4001", wantProtect: false},
+		{name: "A does not inherit B IPv4 overlay", match: nodeA, addr: "10.88.0.9:4001", wantProtect: true},
+		{name: "B IPv4 overlay", match: nodeB, addr: "10.88.0.9:4001", wantProtect: false},
+		{name: "B does not inherit A IPv4 overlay", match: nodeB, addr: "10.77.0.9:4001", wantProtect: true},
+		{name: "A IPv6 overlay", match: nodeA, addr: "[fd42:77::9]:4001", wantProtect: false},
+		{name: "A does not inherit B IPv6 overlay", match: nodeA, addr: "[fd42:88::9]:4001", wantProtect: true},
+		{name: "B IPv6 overlay", match: nodeB, addr: "[fd42:88::9]:4001", wantProtect: false},
+		{name: "B does not inherit A IPv6 overlay", match: nodeB, addr: "[fd42:77::9]:4001", wantProtect: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldProtectWithOverlay(tc.addr, tc.match); got != tc.wantProtect {
+				t.Fatalf("shouldProtectWithOverlay(%q) = %v, want %v", tc.addr, got, tc.wantProtect)
+			}
+		})
+	}
+}
