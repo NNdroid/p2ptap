@@ -119,7 +119,7 @@ func (p *protectNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transpo
 	// remains compatible with the module's Go version. LocalAddr is part of
 	// transport.Net's contract and must be honored when Pion selects a source
 	// address/interface for an ICE candidate.
-	d := &net.Dialer{LocalAddr: laddr, Control: GetSocketControlHook("")}
+	d := &net.Dialer{LocalAddr: laddr, Control: p.socketControl}
 	conn, err := d.Dial(network, raddr.String())
 	if err != nil {
 		return nil, err
@@ -136,7 +136,7 @@ func (p *protectNet) DialTCP(network string, laddr, raddr *net.TCPAddr) (transpo
 	if raddr == nil {
 		return nil, fmt.Errorf("webrtc dial requires a remote TCP address")
 	}
-	d := &net.Dialer{LocalAddr: laddr, Control: GetSocketControlHook(""), Timeout: 30 * time.Second}
+	d := &net.Dialer{LocalAddr: laddr, Control: p.socketControl, Timeout: 30 * time.Second}
 	conn, err := d.Dial(network, raddr.String())
 	if err != nil {
 		return nil, err
