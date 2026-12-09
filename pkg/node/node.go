@@ -1862,7 +1862,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 			return &net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 15 * time.Second,
-				Control:   GetSocketControlHook(""),
+				Control:   GetSocketControlHookForOverlay("", cfg.TapIP, cfg.TapIPv6),
 			}, nil
 		}),
 		tcpt.WithListenControl(listenerProtectControl),
