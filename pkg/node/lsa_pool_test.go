@@ -46,10 +46,10 @@ func TestInvalidateSelfHealsParkedStreamOwner(t *testing.T) {
 	st := &parkedStream{closeCh: make(chan struct{})}
 	pool.streams[target] = st
 
-	m.Lock()
+	m := pool.acquirePeerLock(target)
 	ownerDone := make(chan struct{})
 	go func() {
-		defer func() { m.mu.Unlock(); close(ownerDone) }()
+		defer func() { pool.releasePeerLock(target, m); close(ownerDone) }()
 		<-st.closeCh // parked "inside ReadFrame", woken only by Close
 	}()
 	time.Sleep(50 * time.Millisecond) // owner is settled into its park
@@ -81,14 +81,12 @@ func TestInvalidateBoundedAgainstStuckOwner(t *testing.T) {
 	// guarantee Stop()/Node.Close can never hang again.
 	pool := newTestStreamPool()
 	target := peer.ID("stuck-owner-peer")
-	m := &sync.Mutex{}
-	pool.writeMu[target] = m
+	m := pool.acquirePeerLock(target)
 	st := &parkedStream{closeCh: make(chan struct{})}
 	pool.streams[target] = st
 
-	m.Lock()
 	stop := make(chan struct{})
-	go func() { <-stop; m.Unlock() }()
+	go func() { <-stop; pool.releasePeerLock(target, m) }()
 	defer close(stop)
 
 	done := make(chan time.Duration, 1)
@@ -114,13 +112,11 @@ func TestLSAPoolInvalidateDoesNotCloseReplacement(t *testing.T) {
 	target := peer.ID("invalidate-replacement-peer")
 	old := &parkedStream{closeCh: make(chan struct{})}
 	replacement := &parkedStream{closeCh: make(chan struct{})}
-	m := &sync.Mutex{}
+	m := pool.acquirePeerLock(target)
 	pool.mu.Lock()
 	pool.streams[target] = old
 	pool.writeMu[target] = m
 	pool.mu.Unlock()
-
-	m.Lock()
 	done := make(chan struct{})
 	go func() {
 		pool.Invalidate(target)
@@ -137,7 +133,7 @@ func TestLSAPoolInvalidateDoesNotCloseReplacement(t *testing.T) {
 	case <-time.After(peerInvalidateWaitTimeout + time.Second):
 		t.Fatal("Invalidate did not finish after its bounded lock wait")
 	}
-	m.Unlock()
+	pool.releasePeerLock(target, m)
 
 	pool.mu.Lock()
 	got := pool.streams[target]
