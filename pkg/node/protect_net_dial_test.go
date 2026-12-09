@@ -59,3 +59,64 @@ func TestProtectNetDialUDPHonorsLocalAddress(t *testing.T) {
 	if err != nil { t.Fatalf("ReadFromUDP: %v", err) }
 	if string(buf[:n]) != "udp-local-bind" { t.Fatalf("received %q, want %q", buf[:n], "udp-local-bind") }
 }
+
+
+type testRawConn struct {
+	called bool
+	err error
+}
+
+func (c *testRawConn) Control(fn func(uintptr)) error {
+	c.called = true
+	if c.err != nil {
+		return c.err
+	}
+	fn(0)
+	return nil
+}
+func (*testRawConn) Read(fn func(uintptr) bool) error  { return nil }
+func (*testRawConn) Write(fn func(uintptr) bool) error { return nil }
+
+func TestProtectNetSocketHooksAreNodeScoped(t *testing.T) {
+	previous := overlayCIDRs.Load()
+	defer overlayCIDRs.Store(previous)
+
+	nodeA, err := NewProtectNetForOverlay("10.77.0.0/24", "fd42:77::/64")
+	if err != nil { t.Fatalf("NewProtectNetForOverlay A: %v", err) }
+	nodeB, err := NewProtectNetForOverlay("10.88.0.0/24", "fd42:88::/64")
+	if err != nil { t.Fatalf("NewProtectNetForOverlay B: %v", err) }
+
+	// A later Node must not change the already-created ICE dial hooks.
+	setOverlayCIDRs("10.88.0.0/24", "fd42:88::/64")
+
+	tests := []struct {
+		name string
+		net transport.Net
+		address string
+		wantControl bool
+	}{
+		{name: "A IPv4 overlay", net: nodeA, address: "10.77.0.9:3478", wantControl: false},
+		{name: "A does not inherit B IPv4 overlay", net: nodeA, address: "10.88.0.9:3478", wantControl: true},
+		{name: "B IPv4 overlay", net: nodeB, address: "10.88.0.9:3478", wantControl: false},
+		{name: "B does not inherit A IPv4 overlay", net: nodeB, address: "10.77.0.9:3478", wantControl: true},
+		{name: "A IPv6 overlay", net: nodeA, address: "[fd42:77::9]:3478", wantControl: false},
+		{name: "B IPv6 overlay", net: nodeB, address: "[fd42:88::9]:3478", wantControl: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pn := tc.net.(*protectNet)
+			sentinel := errors.New("control reached")
+			raw := &testRawConn{err: sentinel}
+			err := pn.socketControl("udp", tc.address, raw)
+			if raw.called != tc.wantControl {
+				t.Fatalf("socket Control called = %v, want %v (err=%v)", raw.called, tc.wantControl, err)
+			}
+			if tc.wantControl && !errors.Is(err, sentinel) {
+				t.Fatalf("socket hook error = %v, want sentinel %v", err, sentinel)
+			}
+			if !tc.wantControl && err != nil {
+				t.Fatalf("overlay socket hook error = %v, want nil", err)
+			}
+		})
+	}
+}
