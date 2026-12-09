@@ -96,7 +96,7 @@ type peerWriteLock struct {
 
 // acquirePeerLock pins an entry before waiting for its mutex. A waiter therefore
 // prevents the entry from being deleted and replaced by a second mutex.
-func (e *muxEngine) acquirePeerLock(target peer.ID) *peerWriteLock {
+func (e *muxEngine) pinPeerLock(target peer.ID) *peerWriteLock {
 	e.mu.Lock()
 	m := e.writeMu[target]
 	if m == nil {
@@ -105,9 +105,37 @@ func (e *muxEngine) acquirePeerLock(target peer.ID) *peerWriteLock {
 	}
 	m.refs++
 	e.mu.Unlock()
+	return m
+}
 
+func (e *muxEngine) acquirePeerLock(target peer.ID) *peerWriteLock {
+	m := e.pinPeerLock(target)
 	m.mu.Lock()
 	return m
+}
+
+// acquirePeerLockContext pins the per-peer lock before waiting, preserving the
+// single-lock-per-peer invariant while allowing request deadlines and node
+// shutdown to cancel lock contention.
+func (e *muxEngine) acquirePeerLockContext(ctx context.Context, target peer.ID) (*peerWriteLock, error) {
+	m := e.pinPeerLock(target)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			e.releasePeerLockRef(target, m)
+			return nil, err
+		}
+		if m.mu.TryLock() {
+			return m, nil
+		}
+		select {
+		case <-ctx.Done():
+			e.releasePeerLockRef(target, m)
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // releasePeerLock releases a held mutex and drops its map reference.
@@ -402,9 +430,15 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 	// Serialize only stream acquisition and the frame write. Waiting for a
 	// response while holding this mutex blocks every other control request to
 	// this peer (including SeqSync and LSA) behind one slow Echo/Meta request.
-	m := e.acquirePeerLock(target)
 	ctx, cancel := context.WithTimeout(e.node.ctx, timeout)
 	defer cancel()
+	m, lockErr := e.acquirePeerLockContext(ctx, target)
+	if lockErr != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("mux: request timeout (tag=%d, target=%s): %w", tag, target.ShortString(), ctx.Err())
+		}
+		return nil, lockErr
+	}
 	s := e.getOrOpenLocked(ctx, target)
 	if s == nil {
 		e.releasePeerLock(target, m)

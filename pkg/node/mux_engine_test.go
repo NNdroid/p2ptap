@@ -1141,3 +1141,59 @@ func TestMuxEngineSendRecvReturnsWhenStreamCloses(t *testing.T) {
 		t.Fatalf("sessions has %d entries after stream closure, want 0", remaining)
 	}
 }
+
+
+// TestMuxEngineSendRecvTimeoutIncludesPeerLockWait verifies the request timeout
+// covers time spent queued behind another operation for the same peer.
+func TestMuxEngineSendRecvTimeoutIncludesPeerLockWait(t *testing.T) {
+	target := peer.ID("contended-peer")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pipeA, pipeB := net.Pipe()
+	defer pipeA.Close()
+	defer pipeB.Close()
+	stream := &netStream{conn: pipeA, id: "contended", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: ctx})
+	eng.mu.Lock()
+	eng.streams[target] = stream
+	eng.mu.Unlock()
+
+	held := eng.acquirePeerLock(target)
+	const requestTimeout = 60 * time.Millisecond
+	started := time.Now()
+	result := make(chan error, 1)
+	go func() {
+		_, err := eng.SendRecv(target, mux.TagEcho, []byte("queued"), requestTimeout)
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "request timeout") {
+			eng.releasePeerLock(target, held)
+			t.Fatalf("SendRecv error = %v, want request timeout", err)
+		}
+		if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+			eng.releasePeerLock(target, held)
+			t.Fatalf("SendRecv took %v while waiting for peer lock; timeout was %v", elapsed, requestTimeout)
+		}
+	case <-time.After(500 * time.Millisecond):
+		eng.releasePeerLock(target, held)
+		t.Fatal("SendRecv did not honor its timeout while waiting for peer lock")
+	}
+
+	eng.releasePeerLock(target, held)
+	eng.mu.Lock()
+	_, lockExists := eng.writeMu[target]
+	eng.mu.Unlock()
+	if lockExists {
+		t.Fatal("peer lock entry leaked after canceled waiter and holder release")
+	}
+	eng.sessionsMu.Lock()
+	sessionCount := len(eng.sessions)
+	eng.sessionsMu.Unlock()
+	if sessionCount != 0 {
+		t.Fatalf("sessions has %d entries after lock-wait timeout, want 0", sessionCount)
+	}
+}
