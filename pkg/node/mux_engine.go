@@ -164,8 +164,8 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 	// idle between events by design (LSA/Meta updates arrive on their own
 	// cadence, with no heartbeat), so no read deadline is set here — one would
 	// tear down healthy idle streams. Without the ctx.Done reset, however, a
-	// stream whose peer vanished silently pinned this goroutine and its 1 MiB
-	// read buffer until the node's own shutdown tore the host down.
+	// stream whose peer vanished silently pins this goroutine and its reusable
+	// read scratch until the node's own shutdown tears the host down.
 	if n := e.node; n.ctx != nil {
 		streamDone := make(chan struct{})
 		defer close(streamDone)
@@ -177,13 +177,14 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 			}
 		}()
 	}
-	// maxFrameLen rather than a tighter bound: an LSA snapshot carries up to
-	// maxLSANeighbors neighbours per origin, so the control channel is the only
-	// mux channel whose frames can approach the full frame budget.
-	buf := make([]byte, maxFrameLen+mux.HeaderLen)
+	// Most control frames fit in a small scratch buffer. mux.ReadFrameGrow enforces
+	// the full 1 MiB protocol limit and uses a temporary allocation for a jumbo
+	// frame, without retaining that allocation for the lifetime of this stream.
+	const muxControlReadBufferLen = 16 << 10
+	buf := make([]byte, muxControlReadBufferLen)
 
 	for {
-		tag, dir, reqID, payload, err := mux.ReadFrame(s, buf)
+		tag, dir, reqID, payload, err := mux.ReadFrameGrow(s, buf)
 		if err != nil {
 			return
 		}
