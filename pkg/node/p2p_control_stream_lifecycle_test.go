@@ -76,7 +76,6 @@ func TestLSAPoolDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
 	}
 	pool.mu.Lock()
 	pool.streams[target] = st
-	pool.writeMu[target] = &sync.Mutex{}
 	pool.mu.Unlock()
 
 	if pool.DropConnStreams(target, &netConn{}) {
@@ -286,18 +285,16 @@ func TestLSAPoolDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 		conn: &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr},
 	}
 	pool := newTestStreamPool()
+	lock := pool.acquirePeerLock(target)
 	pool.mu.Lock()
 	pool.streams[target] = oldStream
-	pool.writeMu[target] = &sync.Mutex{}
-	lock := pool.writeMu[target]
 	pool.mu.Unlock()
-	lock.Lock()
 	result := make(chan bool, 1)
 	go func() { result <- pool.DropConnStreams(target, &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr}) }()
 	select {
 	case <-oldStream.connCalled:
 	case <-time.After(time.Second):
-		lock.Unlock()
+		pool.releasePeerLock(target, lock)
 		t.Fatal("LSA DropConnStreams did not inspect the original stream")
 	}
 	pool.mu.Lock()
@@ -307,10 +304,10 @@ func TestLSAPoolDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 	case dropped := <-result:
 		if !dropped { t.Fatal("DropConnStreams did not report the matching dead connection") }
 	case <-time.After(peerInvalidateWaitTimeout + time.Second):
-		lock.Unlock()
+		pool.releasePeerLock(target, lock)
 		t.Fatal("LSA DropConnStreams did not finish after its bounded lock wait")
 	}
-	lock.Unlock()
+	pool.releasePeerLock(target, lock)
 	pool.mu.Lock()
 	got := pool.streams[target]
 	pool.mu.Unlock()

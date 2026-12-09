@@ -39,7 +39,7 @@ type lsaStreamPool struct {
 	// mu guards the two maps below (never held across a blocking NewStream).
 	mu       sync.Mutex
 	streams  map[peer.ID]network.Stream
-	writeMu  map[peer.ID]*sync.Mutex
+	writeMu  map[peer.ID]*lsaPeerLock
 	protocol protocol.ID // which control protocol this pool serves
 	// openTimeout bounds a cold stream open. Zero falls back to
 	// lsaPoolDefaultOpenTimeout; the echo pool overrides it with the probe's
@@ -57,19 +57,52 @@ func newLSAStreamPool(n *Node, proto protocol.ID) *lsaStreamPool {
 	return &lsaStreamPool{
 		node:     n,
 		streams:  make(map[peer.ID]network.Stream),
-		writeMu:  make(map[peer.ID]*sync.Mutex),
+		writeMu:  make(map[peer.ID]*lsaPeerLock),
 		protocol: proto,
 	}
 }
 
-// peerMu returns the per-peer mutex, creating it on first use. Caller must hold mu.
-func (p *lsaStreamPool) peerMuLocked(target peer.ID) *sync.Mutex {
-	m, ok := p.writeMu[target]
-	if !ok {
-		m = &sync.Mutex{}
+// lsaPeerLock is a reference-counted per-peer lock. refs includes holders,
+// waiters, and lifecycle callbacks that have pinned the entry. Idle entries
+// are removed so churn through transient peers cannot grow writeMu forever.
+type lsaPeerLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// pinPeerLockLocked returns a pinned lock entry. Caller must hold p.mu.
+func (p *lsaStreamPool) pinPeerLockLocked(target peer.ID) *lsaPeerLock {
+	m := p.writeMu[target]
+	if m == nil {
+		m = &lsaPeerLock{}
 		p.writeMu[target] = m
 	}
+	m.refs++
 	return m
+}
+
+func (p *lsaStreamPool) acquirePeerLock(target peer.ID) *lsaPeerLock {
+	p.mu.Lock()
+	m := p.pinPeerLockLocked(target)
+	p.mu.Unlock()
+	m.mu.Lock()
+	return m
+}
+
+// releasePeerLockRef drops a pin without unlocking the peer mutex.
+func (p *lsaStreamPool) releasePeerLockRef(target peer.ID, m *lsaPeerLock) {
+	p.mu.Lock()
+	m.refs--
+	if m.refs == 0 && p.writeMu[target] == m {
+		delete(p.writeMu, target)
+	}
+	p.mu.Unlock()
+}
+
+// releasePeerLock releases a held mutex and then drops its map reference.
+func (p *lsaStreamPool) releasePeerLock(target peer.ID, m *lsaPeerLock) {
+	m.mu.Unlock()
+	p.releasePeerLockRef(target, m)
 }
 
 // Submit sends data to the given peer over its persistent stream. It returns
@@ -80,12 +113,8 @@ func (p *lsaStreamPool) Submit(target peer.ID, data []byte) bool {
 	if p == nil {
 		return false
 	}
-	p.mu.Lock()
-	m := p.peerMuLocked(target)
-	p.mu.Unlock()
-
-	m.Lock()
-	defer m.Unlock()
+	m := p.acquirePeerLock(target)
+	defer p.releasePeerLock(target, m)
 
 	s := p.getOrOpenLocked(target)
 	if s == nil {
@@ -116,12 +145,8 @@ func (p *lsaStreamPool) WithStream(target peer.ID, fn func(s network.Stream) err
 	if p == nil {
 		return false
 	}
-	p.mu.Lock()
-	m := p.peerMuLocked(target)
-	p.mu.Unlock()
-
-	m.Lock()
-	defer m.Unlock()
+	m := p.acquirePeerLock(target)
+	defer p.releasePeerLock(target, m)
 
 	s := p.getOrOpenLocked(target)
 	if s == nil {
@@ -219,13 +244,20 @@ func (p *lsaStreamPool) Invalidate(target peer.ID) {
 		return
 	}
 	p.mu.Lock()
-	m, ok := p.writeMu[target]
+	m := p.writeMu[target]
 	s := p.streams[target]
+	if m == nil && s != nil {
+		m = &lsaPeerLock{}
+		p.writeMu[target] = m
+	}
+	if m != nil {
+		m.refs++
+	}
 	p.mu.Unlock()
-	if !ok {
+	if m == nil {
 		return
 	}
-	if !tryLockTimeout(m, peerInvalidateWaitTimeout) {
+	if !tryLockTimeout(&m.mu, peerInvalidateWaitTimeout) {
 		// The lock owner is parked inside a stream operation (WriteFrame /
 		// WithStream fn → ReadFrame) that never returns — on shutdown this is
 		// the documented case where host.Close timed out and left the cached
@@ -236,19 +268,19 @@ func (p *lsaStreamPool) Invalidate(target peer.ID) {
 		// cross-goroutine and turns the parked read/write into an error, so
 		// the owner returns and releases m on its own.
 		//
-		// Nothing further is needed here: closeLocked already removed the map
-		// entry, and the owner's own error path re-runs closeLocked (a no-op).
-		// A stream opened LATER by another caller must hold m, so it can only
-		// appear after this point — and must NOT be closed by us.
+		// Remove only the stream observed when this invalidation began. A
+		// replacement installed while waiting belongs to a later operation and
+		// must remain open.
 		if s != nil {
 			p.closeStreamIfCurrent(target, s)
 		}
+		p.releasePeerLockRef(target, m)
 		return
 	}
-	defer m.Unlock()
 	if s != nil {
 		p.closeStreamIfCurrent(target, s)
 	}
+	p.releasePeerLock(target, m)
 }
 
 // DropConnStreams drops the peer's cached control stream only if it is pinned to
@@ -263,14 +295,22 @@ func (p *lsaStreamPool) DropConnStreams(target peer.ID, deadConn network.Conn) b
 		return false
 	}
 	p.mu.Lock()
-	m, ok := p.writeMu[target]
+	m := p.writeMu[target]
 	s := p.streams[target]
+	if s != nil {
+		if m == nil {
+			m = &lsaPeerLock{}
+			p.writeMu[target] = m
+		}
+		m.refs++
+	}
 	p.mu.Unlock()
 	if s == nil {
 		return false
 	}
 	sc := s.Conn()
 	if sc == nil || sc.RemotePeer() != target {
+		p.releasePeerLockRef(target, m)
 		return false
 	}
 	// Logical boot-relay streams have no physical remote multiaddr and must
@@ -278,14 +318,16 @@ func (p *lsaStreamPool) DropConnStreams(target peer.ID, deadConn network.Conn) b
 	streamAddr := sc.RemoteMultiaddr()
 	deadAddr := deadConn.RemoteMultiaddr()
 	if streamAddr == nil || deadAddr == nil || streamAddr.String() != deadAddr.String() {
+		p.releasePeerLockRef(target, m)
 		return false
 	}
-	if !ok || !tryLockTimeout(m, peerInvalidateWaitTimeout) {
+	if !tryLockTimeout(&m.mu, peerInvalidateWaitTimeout) {
 		p.closeStreamIfCurrent(target, s)
+		p.releasePeerLockRef(target, m)
 		return true
 	}
-	defer m.Unlock()
 	p.closeStreamIfCurrent(target, s)
+	p.releasePeerLock(target, m)
 	return true
 }
 
