@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
+	"strings"
 	"testing"
 	"time"
 
@@ -400,5 +401,66 @@ func TestResolveTURNServerAddrRejectsInvalidEndpoint(t *testing.T) {
 				t.Fatalf("resolveTURNServerAddr(%q) unexpectedly succeeded", address)
 			}
 		})
+	}
+}
+
+func TestResolveTURNServerAddrsPreservesIPFamilyAndDeduplicatesLiterals(t *testing.T) {
+	for _, tc := range []struct {
+		name, address, wantIP string
+		wantNetwork string
+	}{
+		{name: "IPv4 literal", address: "192.0.2.10:3478", wantIP: "192.0.2.10", wantNetwork: "udp4"},
+		{name: "IPv6 literal", address: "[2001:db8::10]:3478", wantIP: "2001:db8::10", wantNetwork: "udp6"},
+		{name: "IPv4 mapped literal", address: "[::ffff:192.0.2.10]:3478", wantIP: "192.0.2.10", wantNetwork: "udp4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addrs, err := resolveTURNServerAddrs(context.Background(), tc.address, nil)
+			if err != nil { t.Fatalf("resolveTURNServerAddrs() error = %v", err) }
+			if len(addrs) != 1 { t.Fatalf("got %d candidates, want 1", len(addrs)) }
+			if got := addrs[0].IP.String(); got != tc.wantIP { t.Fatalf("IP = %q, want %q", got, tc.wantIP) }
+			network, _, err := turnControlNetwork(addrs[0].IP)
+			if err != nil { t.Fatal(err) }
+			if network != tc.wantNetwork { t.Fatalf("network = %q, want %q", network, tc.wantNetwork) }
+		})
+	}
+}
+
+func TestListenTURNControlConnFallsBackAcrossAddressFamilies(t *testing.T) {
+	candidates := []*net.UDPAddr{
+		{IP: net.ParseIP("2001:db8::10"), Port: 3478},
+		{IP: net.ParseIP("192.0.2.10"), Port: 3478},
+	}
+	wantErr := errors.New("IPv6 unavailable")
+	conn := &turnStateTestPacketConn{}
+	var attempted []string
+	gotConn, gotRemote, err := listenTURNControlConnForCandidates(context.Background(), candidates,
+		func(_ context.Context, network, localAddress string) (net.PacketConn, error) {
+			attempted = append(attempted, network+" "+localAddress)
+			if network == "udp6" { return nil, wantErr }
+			return conn, nil
+		})
+	if err != nil { t.Fatalf("listenTURNControlConnForCandidates() error = %v", err) }
+	if gotConn != conn { t.Fatal("returned unexpected PacketConn") }
+	if gotRemote != "192.0.2.10:3478" { t.Fatalf("remote = %q, want IPv4 candidate", gotRemote) }
+	if len(attempted) != 2 || !strings.HasPrefix(attempted[0], "udp6 ") || !strings.HasPrefix(attempted[1], "udp4 ") {
+		t.Fatalf("attempt order = %v, want udp6 then udp4", attempted)
+	}
+}
+
+func TestListenTURNControlConnReportsAllCandidateFailures(t *testing.T) {
+	candidates := []*net.UDPAddr{
+		{IP: net.ParseIP("2001:db8::10"), Port: 3478},
+		{IP: net.ParseIP("192.0.2.10"), Port: 3478},
+	}
+	attempts := 0
+	_, _, err := listenTURNControlConnForCandidates(context.Background(), candidates,
+		func(_ context.Context, network, _ string) (net.PacketConn, error) {
+			attempts++
+			return nil, errors.New(network + " unavailable")
+		})
+	if err == nil { t.Fatal("expected all-candidates-failed error") }
+	if attempts != 2 { t.Fatalf("attempts = %d, want 2", attempts) }
+	if !strings.Contains(err.Error(), "udp6") || !strings.Contains(err.Error(), "udp4") {
+		t.Fatalf("error does not describe both failures: %v", err)
 	}
 }
