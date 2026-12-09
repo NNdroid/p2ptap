@@ -580,15 +580,23 @@ func (e *muxEngine) Invalidate(target peer.ID) {
 		m = &peerWriteLock{}
 		e.writeMu[target] = m
 	}
+	// Capture the stream associated with this invalidation event. If the
+	// peer-lock wait expires while its owner is recovering and installs a
+	// replacement, cleanup must not close that newer stream.
+	s := e.streams[target]
 	m.refs++
 	e.mu.Unlock()
 
 	if !tryLockTimeout(&m.mu, peerInvalidateWaitTimeout) {
-		e.closeLocked(target)
+		if s != nil {
+			e.closeStreamIfCurrent(target, s)
+		}
 		e.releasePeerLockRef(target, m)
 		return
 	}
-	e.closeLocked(target)
+	if s != nil {
+		e.closeStreamIfCurrent(target, s)
+	}
 	e.releasePeerLock(target, m)
 }
 
