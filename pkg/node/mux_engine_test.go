@@ -871,3 +871,50 @@ func TestMuxEngineControlHandlerFanoutIsBounded(t *testing.T) {
 		t.Fatalf("handler slot was not released; inflight = %d", got)
 	}
 }
+
+
+// TestMuxEngineHandlerShutdownClosesAdmissionAndWaitsForAcceptedHandlers
+// verifies shutdown cannot race WaitGroup.Wait with a late handler admission.
+func TestMuxEngineHandlerShutdownClosesAdmissionAndWaitsForAcceptedHandlers(t *testing.T) {
+	engine := newMuxEngine(&Node{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	if !engine.launchControlHandler(peer.ID("peer"), mux.TagEcho, func() {
+		close(started)
+		<-release
+	}) {
+		t.Fatal("initial handler was not admitted")
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	engine.stopHandlers()
+	if engine.launchControlHandler(peer.ID("peer"), mux.TagEcho, func() {
+		t.Error("handler ran after shutdown admission closed")
+	}) {
+		t.Fatal("handler admitted after shutdown")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		engine.waitHandlers()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("waitHandlers returned while an admitted handler was still running")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("waitHandlers did not return after handler completion")
+	}
+	if got := engine.inflightControlHandlers.Load(); got != 0 {
+		t.Fatalf("inflight handlers = %d after shutdown, want 0", got)
+	}
+}

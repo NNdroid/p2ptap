@@ -4688,6 +4688,12 @@ func (n *Node) Close() error {
 		}
 	}
 	n.cancel()
+	// Close mux handler admission before the shutdown wait begins. The mux
+	// stream readers are reset by the cancelled node context; handlers already
+	// admitted are accounted for by muxEngine.waitHandlers below.
+	if n.muxEngine != nil {
+		n.muxEngine.stopHandlers()
+	}
 
 	// Wake any blocked boot-relay control-stream readers (SeqSync/Meta/Echo
 	// handlers, or a metaPool client awaiting a reply) BEFORE the pool
@@ -4794,7 +4800,13 @@ func (n *Node) Close() error {
 	// (e.g. `go test -count=N`) to hang for tens of seconds and overlap,
 	// corrupting subsequent overlay setup.
 	wgDone := make(chan struct{})
-	go func() { n.wg.Wait(); close(wgDone) }()
+	go func() {
+		n.wg.Wait()
+		if n.muxEngine != nil {
+			n.muxEngine.waitHandlers()
+		}
+		close(wgDone)
+	}()
 	select {
 	case <-wgDone:
 	case <-time.After(teardownWorkersTimeout):

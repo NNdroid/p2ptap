@@ -52,6 +52,12 @@ type muxEngine struct {
 	// goroutine growth.
 	inflightControlHandlers atomic.Int64
 
+	// handlerMu serializes handler admission with shutdown. It ensures no
+	// WaitGroup Add can race with the shutdown Wait after admission is closed.
+	handlerMu     sync.Mutex
+	handlersClosed bool
+	handlerWG     sync.WaitGroup
+
 	// Data frames are processed synchronously by each stream reader to
 	// preserve wire order. Independent streams run concurrently.
 }
@@ -227,13 +233,26 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 // its own goroutine with a recover() guard so a panic in one handler does
 // not kill the process.
 func (e *muxEngine) launchControlHandler(from peer.ID, tag uint8, handler func()) bool {
+	// Admission and WaitGroup.Add share the shutdown mutex. Once stopHandlers
+	// closes admission, waitHandlers can safely Wait without an Add-after-zero
+	// race from a stream reader that was already dispatching.
+	e.handlerMu.Lock()
+	if e.handlersClosed {
+		e.handlerMu.Unlock()
+		return false
+	}
 	if e.inflightControlHandlers.Add(1) > muxInflightControlHandlersMax {
 		e.inflightControlHandlers.Add(-1)
+		e.handlerMu.Unlock()
 		log.Warn("mux: control handler cap (%d) reached; dropping tag=%d from %s",
 			muxInflightControlHandlersMax, tag, from.ShortString())
 		return false
 	}
+	e.handlerWG.Add(1)
+	e.handlerMu.Unlock()
+
 	go func() {
+		defer e.handlerWG.Done()
 		defer e.inflightControlHandlers.Add(-1)
 		defer func() {
 			if r := recover(); r != nil {
@@ -243,6 +262,19 @@ func (e *muxEngine) launchControlHandler(from peer.ID, tag uint8, handler func()
 		handler()
 	}()
 	return true
+}
+
+// stopHandlers prevents new control handlers from being admitted. Call it
+// immediately after cancelling the node context, before shutdown begins waiting.
+func (e *muxEngine) stopHandlers() {
+	e.handlerMu.Lock()
+	e.handlersClosed = true
+	e.handlerMu.Unlock()
+}
+
+// waitHandlers waits for every handler admitted before stopHandlers.
+func (e *muxEngine) waitHandlers() {
+	e.handlerWG.Wait()
 }
 
 // dispatch calls the protocol handler for a mux tag. Handler goroutines are
