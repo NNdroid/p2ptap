@@ -874,6 +874,25 @@ func TestMuxEngineControlHandlerFanoutIsBounded(t *testing.T) {
 }
 
 
+// TestMuxEngineDispatchRejectsBeforePayloadCopy verifies unknown tags and
+// requests rejected by the handler cap do not reserve handlers. dispatch
+// performs tag validation and admission before making its owned payload copy.
+func TestMuxEngineDispatchRejectsBeforePayloadCopy(t *testing.T) {
+	engine := newMuxEngine(&Node{})
+
+	payload := make([]byte, mux.MaxPayloadLen)
+	engine.dispatch(peer.ID("peer"), 0xFF, nil, 1, payload)
+	if got := engine.inflightControlHandlers.Load(); got != 0 {
+		t.Fatalf("unknown tag consumed a handler slot: %d", got)
+	}
+
+	engine.inflightControlHandlers.Store(muxInflightControlHandlersMax)
+	engine.dispatch(peer.ID("peer"), mux.TagEcho, nil, 2, payload)
+	if got := engine.inflightControlHandlers.Load(); got != muxInflightControlHandlersMax {
+		t.Fatalf("rejected request changed handler count: %d", got)
+	}
+}
+
 // TestMuxEngineHandlerShutdownClosesAdmissionAndWaitsForAcceptedHandlers
 // verifies shutdown cannot race WaitGroup.Wait with a late handler admission.
 func TestMuxEngineHandlerShutdownClosesAdmissionAndWaitsForAcceptedHandlers(t *testing.T) {

@@ -190,22 +190,10 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 
 		switch dir {
 		case mux.DirRequest, mux.DirBroadcast:
-			sess := &muxSession{
-				tag:     tag,
-				reqID:   reqID,
-				stream:  s,
-				request: append([]byte(nil), payload...),
-				respCh:  make(chan []byte, 1),
-			}
-			// No e.sessions entry for an INBOUND request. sess.respCh is never
-			// read for one: the handler replies straight onto this stream via
-			// muxStream.Write, which is a direct field access, not a map lookup.
-			// Storing the entry leaked one map slot + struct + channel + payload
-			// copy forever for every request frame, and reqID is a guessable
-			// global counter — a peer spraying distinct reqIDs grew the table
-			// without bound (1 MiB payloads) and could pre-empt a reqID we had
-			// not yet issued.
-			e.dispatch(from, tag, sess)
+			// Resolve the tag and reserve a handler slot before copying payload.
+			// Unknown tags and requests rejected by the global fanout cap should
+			// not allocate a second copy of an attacker-controlled frame.
+			e.dispatch(from, tag, s, reqID, payload)
 
 		case mux.DirResponse:
 			e.sessionsMu.Lock()
@@ -246,25 +234,28 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 // dispatch calls the protocol handler for a mux tag. Each handler runs in
 // its own goroutine with a recover() guard so a panic in one handler does
 // not kill the process.
-func (e *muxEngine) launchControlHandler(from peer.ID, tag uint8, handler func()) bool {
+func (e *muxEngine) admitControlHandler(from peer.ID, tag uint8) bool {
 	// Admission and WaitGroup.Add share the shutdown mutex. Once stopHandlers
 	// closes admission, waitHandlers can safely Wait without an Add-after-zero
 	// race from a stream reader that was already dispatching.
 	e.handlerMu.Lock()
+	defer e.handlerMu.Unlock()
 	if e.handlersClosed {
-		e.handlerMu.Unlock()
 		return false
 	}
 	if e.inflightControlHandlers.Add(1) > muxInflightControlHandlersMax {
 		e.inflightControlHandlers.Add(-1)
-		e.handlerMu.Unlock()
 		log.Warn("mux: control handler cap (%d) reached; dropping tag=%d from %s",
 			muxInflightControlHandlersMax, tag, from.ShortString())
 		return false
 	}
 	e.handlerWG.Add(1)
-	e.handlerMu.Unlock()
+	return true
+}
 
+// runAdmittedControlHandler starts a handler whose slot and WaitGroup entry
+// have already been reserved by admitControlHandler.
+func (e *muxEngine) runAdmittedControlHandler(from peer.ID, tag uint8, handler func()) {
 	go func() {
 		defer e.handlerWG.Done()
 		defer e.inflightControlHandlers.Add(-1)
@@ -275,6 +266,13 @@ func (e *muxEngine) launchControlHandler(from peer.ID, tag uint8, handler func()
 		}()
 		handler()
 	}()
+}
+
+func (e *muxEngine) launchControlHandler(from peer.ID, tag uint8, handler func()) bool {
+	if !e.admitControlHandler(from, tag) {
+		return false
+	}
+	e.runAdmittedControlHandler(from, tag, handler)
 	return true
 }
 
@@ -294,10 +292,7 @@ func (e *muxEngine) waitHandlers() {
 // dispatch calls the protocol handler for a mux tag. Handler goroutines are
 // globally bounded because a peer can send unlimited requests over one stream;
 // the inbound stream cap alone does not constrain per-stream request fan-out.
-func (e *muxEngine) dispatch(from peer.ID, tag uint8, sess *muxSession) {
-	ms := &muxStream{sess: sess}
-	wrapped := &logicalPeerStream{Stream: ms, logical: from}
-
+func (e *muxEngine) dispatch(from peer.ID, tag uint8, stream network.Stream, reqID uint32, payload []byte) {
 	var handler func(network.Stream)
 	switch tag {
 	case mux.TagSeqSync:
@@ -316,7 +311,23 @@ func (e *muxEngine) dispatch(from peer.ID, tag uint8, sess *muxSession) {
 		log.Warn("mux: no handler for tag %d (from %s)", tag, from.ShortString())
 		return
 	}
-	e.launchControlHandler(from, tag, func() { handler(wrapped) })
+
+	// Reserve capacity before copying payload. A peer can send frames up to
+	// MaxPayloadLen; when the global handler cap is full, rejecting the frame
+	// without a second 1 MiB allocation keeps memory pressure bounded.
+	if !e.admitControlHandler(from, tag) {
+		return
+	}
+	sess := &muxSession{
+		tag:     tag,
+		reqID:   reqID,
+		stream:  stream,
+		request: append([]byte(nil), payload...),
+		respCh:  make(chan []byte, 1),
+	}
+	ms := &muxStream{sess: sess}
+	wrapped := &logicalPeerStream{Stream: ms, logical: from}
+	e.runAdmittedControlHandler(from, tag, func() { handler(wrapped) })
 }
 
 // Send sends a fire-and-forget mux frame (no response expected).
