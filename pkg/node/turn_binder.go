@@ -960,7 +960,7 @@ func hasTURNCredentials(serverURL string) bool {
 // resolveTURNServerAddr resolves a TURN endpoint before creating its control
 // socket. Resolving up front is important because Pion receives a pre-created
 // PacketConn and otherwise cannot choose the correct local address family.
-func resolveTURNServerAddr(ctx context.Context, serverAddr string, control func(network, address string, c syscall.RawConn) error) (*net.UDPAddr, error) {
+func resolveTURNServerAddrs(ctx context.Context, serverAddr string, control func(network, address string, c syscall.RawConn) error) ([]*net.UDPAddr, error) {
 	host, portText, err := net.SplitHostPort(serverAddr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid TURN server address %q: %w", serverAddr, err)
@@ -971,7 +971,7 @@ func resolveTURNServerAddr(ctx context.Context, serverAddr string, control func(
 	}
 	ipHost, zone, _ := strings.Cut(host, "%")
 	if ip := net.ParseIP(ipHost); ip != nil {
-		return &net.UDPAddr{IP: ip, Port: port, Zone: zone}, nil
+		return []*net.UDPAddr{{IP: ip, Port: port, Zone: zone}}, nil
 	}
 
 	resolver := &net.Resolver{PreferGo: true}
@@ -984,12 +984,42 @@ func resolveTURNServerAddr(ctx context.Context, serverAddr string, control func(
 	if err != nil {
 		return nil, fmt.Errorf("resolve TURN server %q: %w", host, err)
 	}
-	for _, ip := range ips {
-		if ip.IP != nil {
-			return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
+	addrs := make([]*net.UDPAddr, 0, len(ips))
+	seen := make(map[string]struct{}, len(ips))
+	for _, resolved := range ips {
+		if resolved.IP == nil {
+			continue
 		}
+		// Normalize IPv4-mapped IPv6 answers so they use udp4, and avoid
+		// attempting the same endpoint more than once.
+		ip := resolved.IP
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		} else if ip.To16() == nil {
+			continue
+		}
+		addr := &net.UDPAddr{IP: ip, Port: port, Zone: resolved.Zone}
+		key := addr.String()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		addrs = append(addrs, addr)
 	}
-	return nil, fmt.Errorf("resolve TURN server %q: no IP addresses", host)
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("resolve TURN server %q: no IP addresses", host)
+	}
+	return addrs, nil
+}
+
+// resolveTURNServerAddr preserves the original single-address helper for
+// callers that only need the resolver's preferred endpoint.
+func resolveTURNServerAddr(ctx context.Context, serverAddr string, control func(network, address string, c syscall.RawConn) error) (*net.UDPAddr, error) {
+	addrs, err := resolveTURNServerAddrs(ctx, serverAddr, control)
+	if err != nil {
+		return nil, err
+	}
+	return addrs[0], nil
 }
 
 func turnControlNetwork(ip net.IP) (network, localAddress string, err error) {
@@ -1008,21 +1038,40 @@ func turnControlNetwork(ip net.IP) (network, localAddress string, err error) {
 // newTURNControlConnForServer resolves the remote endpoint and binds a local
 // UDP socket with the matching address family. The returned server address is
 // numeric so Pion does not perform an unprotected second DNS lookup.
-func newTURNControlConnForServer(ctx context.Context, serverAddr string, control func(network, address string, c syscall.RawConn) error) (net.PacketConn, string, error) {
-	remote, err := resolveTURNServerAddr(ctx, serverAddr, control)
-	if err != nil {
-		return nil, "", err
+func listenTURNControlConnForCandidates(ctx context.Context, candidates []*net.UDPAddr, listen func(context.Context, string, string) (net.PacketConn, error)) (net.PacketConn, string, error) {
+	if len(candidates) == 0 {
+		return nil, "", fmt.Errorf("no TURN server address candidates")
 	}
-	network, localAddress, err := turnControlNetwork(remote.IP)
+	var failures []string
+	for _, remote := range candidates {
+		if remote == nil || remote.IP == nil {
+			failures = append(failures, "invalid TURN address candidate")
+			continue
+		}
+		network, localAddress, err := turnControlNetwork(remote.IP)
+		if err != nil {
+			failures = append(failures, err.Error())
+			continue
+		}
+		conn, err := listen(ctx, network, localAddress)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s %s: %v", network, remote, err))
+			continue
+		}
+		return conn, remote.String(), nil
+	}
+	return nil, "", fmt.Errorf("create TURN control conn: all %d address candidate(s) failed: %s", len(candidates), strings.Join(failures, "; "))
+}
+
+func newTURNControlConnForServer(ctx context.Context, serverAddr string, control func(network, address string, c syscall.RawConn) error) (net.PacketConn, string, error) {
+	candidates, err := resolveTURNServerAddrs(ctx, serverAddr, control)
 	if err != nil {
 		return nil, "", err
 	}
 	lc := net.ListenConfig{Control: control}
-	conn, err := lc.ListenPacket(ctx, network, localAddress)
-	if err != nil {
-		return nil, "", fmt.Errorf("create TURN %s control conn: %w", network, err)
-	}
-	return conn, remote.String(), nil
+	return listenTURNControlConnForCandidates(ctx, candidates, func(ctx context.Context, network, localAddress string) (net.PacketConn, error) {
+		return lc.ListenPacket(ctx, network, localAddress)
+	})
 }
 
 func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.Multiaddr, error) {
