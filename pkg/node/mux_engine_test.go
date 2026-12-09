@@ -25,6 +25,16 @@ type netStream struct {
 	protoID protocol.ID
 }
 
+type resetTrackingStream struct {
+	network.Stream
+	reset bool
+}
+
+func (s *resetTrackingStream) Reset() error {
+	s.reset = true
+	return nil
+}
+
 func (s *netStream) Read(p []byte) (int, error)                     { return s.conn.Read(p) }
 func (s *netStream) Write(p []byte) (int, error)                    { return s.conn.Write(p) }
 func (s *netStream) Close() error                                   { return s.conn.Close() }
@@ -1328,5 +1338,30 @@ func TestMuxEngineInvalidateDoesNotCloseReplacement(t *testing.T) {
 	}
 	if err := <-writeDone; err != nil {
 		t.Fatalf("replacement stream was closed: %v", err)
+	}
+}
+
+
+func TestMuxEngineRejectsStreamsAfterInvalidateAll(t *testing.T) {
+	eng := newMuxEngine(&Node{})
+	target := peer.ID("shutdown-admission-peer")
+	eng.InvalidateAll()
+
+	late := &resetTrackingStream{}
+	if eng.cacheStream(target, late) {
+		t.Fatal("mux engine admitted a stream after InvalidateAll")
+	}
+	if !late.reset {
+		t.Fatal("late stream was not reset after losing the shutdown race")
+	}
+
+	eng.mu.Lock()
+	_, exists := eng.streams[target]
+	eng.mu.Unlock()
+	if exists {
+		t.Fatal("mux engine cached a stream after shutdown")
+	}
+	if got := eng.getOrOpenLocked(context.Background(), target); got != nil {
+		t.Fatal("mux engine attempted to open or return a stream after shutdown")
 	}
 }
