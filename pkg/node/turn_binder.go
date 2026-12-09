@@ -971,6 +971,11 @@ func resolveTURNServerAddrs(ctx context.Context, serverAddr string, control func
 	}
 	ipHost, zone, _ := strings.Cut(host, "%")
 	if ip := net.ParseIP(ipHost); ip != nil {
+		// IPv4-mapped IPv6 literals are normalized by the socket layer to
+		// IPv4. An IPv6 interface zone is invalid for that address family.
+		if ip.To4() != nil {
+			zone = ""
+		}
 		return []*net.UDPAddr{{IP: ip, Port: port, Zone: zone}}, nil
 	}
 
