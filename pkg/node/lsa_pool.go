@@ -40,6 +40,7 @@ type lsaStreamPool struct {
 	mu       sync.Mutex
 	streams  map[peer.ID]network.Stream
 	writeMu  map[peer.ID]*lsaPeerLock
+	closed   bool // guards stream admission after InvalidateAll begins
 	protocol protocol.ID // which control protocol this pool serves
 	// openTimeout bounds a cold stream open. Zero falls back to
 	// lsaPoolDefaultOpenTimeout; the echo pool overrides it with the probe's
@@ -167,6 +168,10 @@ func (p *lsaStreamPool) WithStream(target peer.ID, fn func(s network.Stream) err
 // (otherwise two different peers racing here = concurrent map write panic).
 func (p *lsaStreamPool) getOrOpenLocked(target peer.ID) network.Stream {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
 	s, ok := p.streams[target]
 	p.mu.Unlock()
 	if ok {
@@ -176,6 +181,12 @@ func (p *lsaStreamPool) getOrOpenLocked(target peer.ID) network.Stream {
 }
 
 func (p *lsaStreamPool) openLocked(target peer.ID) network.Stream {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return nil
+	}
 	// Unified control-stream opener: prefer a direct connection, then an
 	// overlay-relay hop (relay-ctrl tunnel), then the boot circuit relay. This
 	// replaces the previous direct-then-circuit split so an LSA/Meta sync with a
@@ -198,15 +209,25 @@ func (p *lsaStreamPool) openLocked(target peer.ID) network.Stream {
 		log.Debug("stream open to %s (%s) failed: %v", target.ShortString(), p.protocol, err)
 		return nil
 	}
-	p.cacheLocked(target, s)
+	if !p.cacheLocked(target, s) {
+		return nil
+	}
 	return s
 }
 
-// cacheLocked stores a freshly opened stream. Caller must NOT hold mu.
-func (p *lsaStreamPool) cacheLocked(target peer.ID, s network.Stream) {
+// cacheLocked stores a freshly opened stream unless shutdown has closed
+// admission. A stream that loses this race is reset so it cannot outlive the
+// pool after InvalidateAll has taken its final snapshot. Caller must NOT hold mu.
+func (p *lsaStreamPool) cacheLocked(target peer.ID, s network.Stream) bool {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = s.Reset()
+		return false
+	}
 	p.streams[target] = s
 	p.mu.Unlock()
+	return true
 }
 
 func (p *lsaStreamPool) closeLocked(target peer.ID) {
@@ -359,6 +380,7 @@ func (p *lsaStreamPool) InvalidateAll() {
 		return
 	}
 	p.mu.Lock()
+	p.closed = true
 	targets := make([]peer.ID, 0, len(p.streams))
 	for id := range p.streams {
 		targets = append(targets, id)
