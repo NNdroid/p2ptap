@@ -64,6 +64,68 @@ func (c *netConn) IsClosed() bool                                    { return fa
 func (c *netConn) String() string                                    { return "netconn" }
 func (c *netConn) As(_ any) bool                                     { return false }
 
+
+func TestMuxEnginePeerWriteLockReleasedAfterUse(t *testing.T) {
+	eng := newMuxEngine(&Node{})
+	target := peer.ID("churned-peer")
+
+	m := eng.acquirePeerLock(target)
+	eng.releasePeerLock(target, m)
+
+	eng.mu.Lock()
+	_, exists := eng.writeMu[target]
+	eng.mu.Unlock()
+	if exists {
+		t.Fatal("idle peer write lock should be removed")
+	}
+}
+
+func TestMuxEnginePeerWriteLockRetainedForWaiters(t *testing.T) {
+	eng := newMuxEngine(&Node{})
+	target := peer.ID("contended-peer")
+	first := eng.acquirePeerLock(target)
+
+	secondReady := make(chan *peerWriteLock, 1)
+	go func() { secondReady <- eng.acquirePeerLock(target) }()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		eng.mu.Lock()
+		refs := eng.writeMu[target].refs
+		eng.mu.Unlock()
+		if refs == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			eng.releasePeerLock(target, first)
+			t.Fatal("second caller did not pin the existing peer lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	eng.mu.Lock()
+	current := eng.writeMu[target]
+	eng.mu.Unlock()
+	if current != first {
+		eng.releasePeerLock(target, first)
+		t.Fatal("concurrent waiter observed a different peer lock")
+	}
+
+	eng.releasePeerLock(target, first)
+	second := <-secondReady
+	if second != first {
+		t.Fatal("waiter acquired a replacement peer lock")
+	}
+	eng.releasePeerLock(target, second)
+
+	eng.mu.Lock()
+	_, exists := eng.writeMu[target]
+	eng.mu.Unlock()
+	if exists {
+		t.Fatal("peer write lock should be removed after the final waiter releases it")
+	}
+}
+
 // TestMuxEngineSend verifies the Send (fire-and-forget) path of muxEngine.
 func TestMuxEngineSend(t *testing.T) {
 	target := peer.ID("target-peer")
@@ -360,7 +422,7 @@ func TestMuxEngineInvalidate(t *testing.T) {
 	eng := newMuxEngine(&Node{ctx: ctx})
 	eng.mu.Lock()
 	eng.streams[target] = s
-	eng.writeMu[target] = &sync.Mutex{}
+	eng.writeMu[target] = &peerWriteLock{}
 	eng.mu.Unlock()
 
 	eng.Invalidate(target)
@@ -386,7 +448,7 @@ func TestMuxEngineInvalidateAll(t *testing.T) {
 		s := &netStream{conn: pipeA, id: "s", protoID: mux.ControlProtocolID}
 		eng.mu.Lock()
 		eng.streams[t] = s
-		eng.writeMu[t] = &sync.Mutex{}
+		eng.writeMu[t] = &peerWriteLock{}
 		eng.mu.Unlock()
 	}
 

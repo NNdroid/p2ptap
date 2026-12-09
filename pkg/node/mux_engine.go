@@ -23,7 +23,7 @@ type muxEngine struct {
 
 	mu      sync.Mutex
 	streams map[peer.ID]network.Stream
-	writeMu map[peer.ID]*sync.Mutex
+	writeMu map[peer.ID]*peerWriteLock
 
 	sessionsMu sync.Mutex
 	sessions   map[uint32]*muxSession
@@ -81,18 +81,50 @@ func newMuxEngine(n *Node) *muxEngine {
 	return &muxEngine{
 		node:     n,
 		streams:  make(map[peer.ID]network.Stream),
-		writeMu:  make(map[peer.ID]*sync.Mutex),
+		writeMu:  make(map[peer.ID]*peerWriteLock),
 		sessions: make(map[uint32]*muxSession),
 	}
 }
 
-func (e *muxEngine) peerMuLocked(target peer.ID) *sync.Mutex {
-	m, ok := e.writeMu[target]
-	if !ok {
-		m = &sync.Mutex{}
+// peerWriteLock serializes operations for one peer. refs includes callers
+// that hold or wait for mu; idle entries are removed to bound memory under
+// repeated peer churn.
+type peerWriteLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// acquirePeerLock pins an entry before waiting for its mutex. A waiter therefore
+// prevents the entry from being deleted and replaced by a second mutex.
+func (e *muxEngine) acquirePeerLock(target peer.ID) *peerWriteLock {
+	e.mu.Lock()
+	m := e.writeMu[target]
+	if m == nil {
+		m = &peerWriteLock{}
 		e.writeMu[target] = m
 	}
+	m.refs++
+	e.mu.Unlock()
+
+	m.mu.Lock()
 	return m
+}
+
+// releasePeerLock releases a held mutex and drops its map reference.
+func (e *muxEngine) releasePeerLock(target peer.ID, m *peerWriteLock) {
+	m.mu.Unlock()
+	e.releasePeerLockRef(target, m)
+}
+
+// releasePeerLockRef drops a reference for a caller that did not acquire mu,
+// such as invalidation whose bounded lock attempt timed out.
+func (e *muxEngine) releasePeerLockRef(target peer.ID, m *peerWriteLock) {
+	e.mu.Lock()
+	m.refs--
+	if m.refs == 0 && e.writeMu[target] == m {
+		delete(e.writeMu, target)
+	}
+	e.mu.Unlock()
 }
 
 func (e *muxEngine) getOrOpenLocked(ctx context.Context, target peer.ID) network.Stream {
@@ -336,12 +368,8 @@ func (e *muxEngine) Send(target peer.ID, tag uint8, payload []byte) bool {
 	if e == nil {
 		return false
 	}
-	e.mu.Lock()
-	m := e.peerMuLocked(target)
-	e.mu.Unlock()
-
-	m.Lock()
-	defer m.Unlock()
+	m := e.acquirePeerLock(target)
+	defer e.releasePeerLock(target, m)
 
 	ctx, cancel := context.WithTimeout(e.node.ctx, 15*time.Second)
 	defer cancel()
@@ -371,19 +399,15 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 	if e == nil {
 		return nil, fmt.Errorf("mux engine is nil")
 	}
-	e.mu.Lock()
-	m := e.peerMuLocked(target)
-	e.mu.Unlock()
-
 	// Serialize only stream acquisition and the frame write. Waiting for a
 	// response while holding this mutex blocks every other control request to
 	// this peer (including SeqSync and LSA) behind one slow Echo/Meta request.
-	m.Lock()
+	m := e.acquirePeerLock(target)
 	ctx, cancel := context.WithTimeout(e.node.ctx, timeout)
 	defer cancel()
 	s := e.getOrOpenLocked(ctx, target)
 	if s == nil {
-		m.Unlock()
+		e.releasePeerLock(target, m)
 		return nil, fmt.Errorf("mux: cannot open stream to %s", target.ShortString())
 	}
 
@@ -408,10 +432,10 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		// A failed write means this cached stream cannot be trusted. Use an
 		// identity check so a concurrently replaced stream is never removed.
 		e.closeStreamIfCurrent(target, s)
-		m.Unlock()
+		e.releasePeerLock(target, m)
 		return nil, fmt.Errorf("mux: write request (tag=%d, target=%s): %w", tag, target.ShortString(), err)
 	}
-	m.Unlock()
+	e.releasePeerLock(target, m)
 
 	select {
 	case resp, ok := <-sess.respCh:
@@ -448,11 +472,11 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		}
 		e.sessionsMu.Unlock()
 		if gotLateResp {
-			m.Unlock()
+			e.releasePeerLock(target, m)
 			return lateResp, nil
 		}
 		if streamClosed {
-			m.Unlock()
+			e.releasePeerLock(target, m)
 			return nil, fmt.Errorf("mux: stream closed while waiting for response (tag=%d, target=%s)", tag, target.ShortString())
 		}
 		// A timeout is a useful dead-stream signal only when no other request
@@ -461,7 +485,7 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		if !pending {
 			e.closeStreamIfCurrent(target, s)
 		}
-		m.Unlock()
+		e.releasePeerLock(target, m)
 
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("mux: request timeout (tag=%d, target=%s): %w", tag, target.ShortString(), ctx.Err())
@@ -502,17 +526,21 @@ func (e *muxEngine) Invalidate(target peer.ID) {
 		return
 	}
 	e.mu.Lock()
-	m, ok := e.writeMu[target]
+	m := e.writeMu[target]
+	if m == nil {
+		m = &peerWriteLock{}
+		e.writeMu[target] = m
+	}
+	m.refs++
 	e.mu.Unlock()
-	if !ok {
-		return
-	}
-	if !tryLockTimeout(m, peerInvalidateWaitTimeout) {
+
+	if !tryLockTimeout(&m.mu, peerInvalidateWaitTimeout) {
 		e.closeLocked(target)
+		e.releasePeerLockRef(target, m)
 		return
 	}
-	defer m.Unlock()
 	e.closeLocked(target)
+	e.releasePeerLock(target, m)
 }
 
 func (e *muxEngine) DropConnStreams(target peer.ID, deadConn network.Conn) bool {
@@ -520,28 +548,38 @@ func (e *muxEngine) DropConnStreams(target peer.ID, deadConn network.Conn) bool 
 		return false
 	}
 	e.mu.Lock()
-	m, ok := e.writeMu[target]
 	s := e.streams[target]
+	m := e.writeMu[target]
+	if s != nil {
+		if m == nil {
+			m = &peerWriteLock{}
+			e.writeMu[target] = m
+		}
+		m.refs++
+	}
 	e.mu.Unlock()
 	if s == nil {
 		return false
 	}
 	sc := s.Conn()
 	if sc == nil || sc.RemotePeer() != target {
+		e.releasePeerLockRef(target, m)
 		return false
 	}
 	// Logical boot-relay streams intentionally expose no physical multiaddr.
 	streamAddr := sc.RemoteMultiaddr()
 	deadAddr := deadConn.RemoteMultiaddr()
 	if streamAddr == nil || deadAddr == nil || streamAddr.String() != deadAddr.String() {
+		e.releasePeerLockRef(target, m)
 		return false
 	}
-	if !ok || !tryLockTimeout(m, peerInvalidateWaitTimeout) {
+	if !tryLockTimeout(&m.mu, peerInvalidateWaitTimeout) {
 		e.closeLocked(target)
+		e.releasePeerLockRef(target, m)
 		return true
 	}
-	defer m.Unlock()
 	e.closeLocked(target)
+	e.releasePeerLock(target, m)
 	return true
 }
 
