@@ -1,6 +1,7 @@
 package node
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 // parkedStream mimics the real deadlock trigger: an owner goroutine parked in
 // a stream operation holding the per-peer mutex, for which ONLY a cross-goroutine
 // Close wakes it (the libp2p stream contract). Invalidate must not sit on
-// m.Lock() forever — that exact hang wedged Android's P2PTap.stop() (holding
+// m.mu.Lock() forever — that exact hang wedged Android's P2PTap.stop() (holding
 // the package mutex) inside Node.Close's InvalidateAll whenever host.Close
 // timed out leaving a relay-ctrl tunnel stream alive, and the UI froze on
 // "Stopping…" permanently.
@@ -32,7 +33,7 @@ func (s *parkedStream) Close() error {
 func newTestStreamPool() *lsaStreamPool {
 	return &lsaStreamPool{
 		streams:  make(map[peer.ID]network.Stream),
-		writeMu:  make(map[peer.ID]*sync.Mutex),
+		writeMu:  make(map[peer.ID]*lsaPeerLock),
 		protocol: protocol.ID("/p2ptap/test/1.0.0"),
 	}
 }
@@ -40,7 +41,7 @@ func newTestStreamPool() *lsaStreamPool {
 func TestInvalidateSelfHealsParkedStreamOwner(t *testing.T) {
 	pool := newTestStreamPool()
 	target := peer.ID("parked-owner-peer")
-	m := &sync.Mutex{}
+	m := &lsaPeerLock{}
 	pool.writeMu[target] = m
 	st := &parkedStream{closeCh: make(chan struct{})}
 	pool.streams[target] = st
@@ -48,7 +49,7 @@ func TestInvalidateSelfHealsParkedStreamOwner(t *testing.T) {
 	m.Lock()
 	ownerDone := make(chan struct{})
 	go func() {
-		defer func() { m.Unlock(); close(ownerDone) }()
+		defer func() { m.mu.Unlock(); close(ownerDone) }()
 		<-st.closeCh // parked "inside ReadFrame", woken only by Close
 	}()
 	time.Sleep(50 * time.Millisecond) // owner is settled into its park
@@ -148,5 +149,57 @@ func TestLSAPoolInvalidateDoesNotCloseReplacement(t *testing.T) {
 	case <-replacement.closeCh:
 		t.Fatal("Invalidate closed the replacement stream")
 	default:
+	}
+}
+
+
+func TestLSAPeerLockEntriesAreReclaimed(t *testing.T) {
+	pool := newTestStreamPool()
+	for i := 0; i < 1000; i++ {
+		target := peer.ID(fmt.Sprintf("churn-peer-%d", i))
+		m := pool.acquirePeerLock(target)
+		pool.releasePeerLock(target, m)
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if len(pool.writeMu) != 0 {
+		t.Fatalf("writeMu retained %d idle peer locks after churn; want 0", len(pool.writeMu))
+	}
+}
+
+func TestLSAPeerLockRetainedForWaiters(t *testing.T) {
+	pool := newTestStreamPool()
+	target := peer.ID("contended-peer")
+	first := pool.acquirePeerLock(target)
+	secondReady := make(chan *lsaPeerLock, 1)
+	go func() { secondReady <- pool.acquirePeerLock(target) }()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		pool.mu.Lock()
+		refs := pool.writeMu[target].refs
+		pool.mu.Unlock()
+		if refs == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			pool.releasePeerLock(target, first)
+			t.Fatal("second caller did not pin the existing peer lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	pool.releasePeerLock(target, first)
+	second := <-secondReady
+	if second != first {
+		t.Fatal("waiter acquired a replacement peer lock")
+	}
+	pool.releasePeerLock(target, second)
+
+	pool.mu.Lock()
+	_, exists := pool.writeMu[target]
+	pool.mu.Unlock()
+	if exists {
+		t.Fatal("peer lock should be removed after the final waiter releases it")
 	}
 }
