@@ -213,18 +213,19 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 					// peer that sent this frame does not own that session.
 					log.Warn("mux: dropping forged response reqID=%d tag=%d on stream %s from %s",
 						reqID, tag, sess.stream.ID(), from.ShortString())
-					sess = nil
 				} else {
+					// Retire and deliver under the same lock. Otherwise a timeout
+					// can observe the missing map entry in the gap between delete
+					// and channel send, misclassify a completed response as lost,
+					// and close a healthy shared stream.
 					delete(e.sessions, reqID)
+					select {
+					case sess.respCh <- append([]byte(nil), payload...):
+					default:
+					}
 				}
 			}
 			e.sessionsMu.Unlock()
-			if sess != nil {
-				select {
-				case sess.respCh <- append([]byte(nil), payload...):
-				default:
-				}
-			}
 		}
 	}
 }
@@ -392,12 +393,21 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		removeSession()
 		return resp, nil
 	case <-ctx.Done():
-		removeSession()
-		// A timeout is a useful dead-stream signal only when no other request
-		// is still using this stream. Reacquire the per-peer write lock before
-		// checking so a new request cannot race between the check and removal.
+		// Linearize timeout cleanup against response delivery. A valid response
+		// is removed from the map and placed on respCh while holding sessionsMu;
+		// taking this lock before removing the session therefore tells us
+		// whether the response won the race. Preserve it even if select chose
+		// ctx.Done while both cases became ready together.
 		m.Lock()
 		e.sessionsMu.Lock()
+		delete(e.sessions, reqID)
+		var lateResp []byte
+		gotLateResp := false
+		select {
+		case lateResp = <-sess.respCh:
+			gotLateResp = true
+		default:
+		}
 		pending := false
 		for _, other := range e.sessions {
 			if other.stream == s {
@@ -406,6 +416,13 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 			}
 		}
 		e.sessionsMu.Unlock()
+		if gotLateResp {
+			m.Unlock()
+			return lateResp, nil
+		}
+		// A timeout is a useful dead-stream signal only when no other request
+		// is still using this stream. The per-peer lock prevents a new request
+		// from racing between the pending check and stream removal.
 		if !pending {
 			e.closeStreamIfCurrent(target, s)
 		}
