@@ -246,6 +246,10 @@ func (p *lsaStreamPool) Invalidate(target peer.ID) {
 	p.mu.Lock()
 	m := p.writeMu[target]
 	s := p.streams[target]
+	if m == nil && s != nil {
+		m = &lsaPeerLock{}
+		p.writeMu[target] = m
+	}
 	if m != nil {
 		m.refs++
 	}
@@ -264,10 +268,9 @@ func (p *lsaStreamPool) Invalidate(target peer.ID) {
 		// cross-goroutine and turns the parked read/write into an error, so
 		// the owner returns and releases m on its own.
 		//
-		// Nothing further is needed here: closeLocked already removed the map
-		// entry, and the owner's own error path re-runs closeLocked (a no-op).
-		// A stream opened LATER by another caller must hold m, so it can only
-		// appear after this point — and must NOT be closed by us.
+		// Remove only the stream observed when this invalidation began. A
+		// replacement installed while waiting belongs to a later operation and
+		// must remain open.
 		if s != nil {
 			p.closeStreamIfCurrent(target, s)
 		}
