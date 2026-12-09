@@ -483,3 +483,137 @@ func TestListenTURNControlConnReportsAllCandidateFailures(t *testing.T) {
 		t.Fatalf("error does not describe both failures: %v", err)
 	}
 }
+
+func TestTryTURNAddressCandidatesRetriesAllocateAcrossFamilies(t *testing.T) {
+	candidates := []*net.UDPAddr{
+		{IP: net.ParseIP("2001:db8::10"), Port: 3478},
+		{IP: net.ParseIP("192.0.2.10"), Port: 3478},
+	}
+	var attempted []string
+	selected, err := tryTURNAddressCandidates(context.Background(), candidates, func(candidate *net.UDPAddr) error {
+		attempted = append(attempted, candidate.String())
+		if candidate.IP.To4() == nil {
+			return errors.New("IPv6 Allocate timed out")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("tryTURNAddressCandidates() error = %v", err)
+	}
+	if selected == nil || selected.IP.String() != "192.0.2.10" {
+		t.Fatalf("selected = %v, want IPv4 candidate", selected)
+	}
+	if len(attempted) != 2 || attempted[0] != "[2001:db8::10]:3478" || attempted[1] != "192.0.2.10:3478" {
+		t.Fatalf("attempt order = %v, want IPv6 then IPv4", attempted)
+	}
+}
+
+func TestTryTURNAddressCandidatesAggregatesAllocateFailures(t *testing.T) {
+	candidates := []*net.UDPAddr{
+		{IP: net.ParseIP("2001:db8::10"), Port: 3478},
+		{IP: net.ParseIP("192.0.2.10"), Port: 3478},
+	}
+	attempts := 0
+	_, err := tryTURNAddressCandidates(context.Background(), candidates, func(candidate *net.UDPAddr) error {
+		attempts++
+		return errors.New(candidate.IP.String() + " Allocate failed")
+	})
+	if err == nil {
+		t.Fatal("expected all-candidates-failed error")
+	}
+	if attempts != len(candidates) {
+		t.Fatalf("attempts = %d, want %d", attempts, len(candidates))
+	}
+	for _, fragment := range []string{"2001:db8::10", "192.0.2.10", "Allocate failed"} {
+		if !strings.Contains(err.Error(), fragment) {
+			t.Fatalf("error %q does not contain %q", err, fragment)
+		}
+	}
+}
+
+func TestTryTURNAddressCandidatesReturnsCancellationAfterFinalAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempts := 0
+	_, err := tryTURNAddressCandidates(ctx, []*net.UDPAddr{
+		{IP: net.ParseIP("192.0.2.10"), Port: 3478},
+	}, func(*net.UDPAddr) error {
+		attempts++
+		cancel()
+		return errors.New("allocation interrupted")
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+}
+
+func TestTryTURNAddressCandidatesStopsWhenContextIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	attempts := 0
+	_, err := tryTURNAddressCandidates(ctx, []*net.UDPAddr{{IP: net.ParseIP("192.0.2.10"), Port: 3478}}, func(*net.UDPAddr) error {
+		attempts++
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if attempts != 0 {
+		t.Fatalf("attempts = %d, want 0 after cancellation", attempts)
+	}
+}
+
+
+func TestResolveTURNServerAddrsDropsZoneFromIPv4MappedLiteral(t *testing.T) {
+	addrs, err := resolveTURNServerAddrs(context.Background(), "[::ffff:192.0.2.10%eth0]:3478", nil)
+	if err != nil {
+		t.Fatalf("resolveTURNServerAddrs() error = %v", err)
+	}
+	if len(addrs) != 1 {
+		t.Fatalf("got %d candidates, want 1", len(addrs))
+	}
+	if got := addrs[0].IP.String(); got != "192.0.2.10" {
+		t.Fatalf("IP = %q, want normalized IPv4", got)
+	}
+	if addrs[0].Zone != "" {
+		t.Fatalf("IPv4-mapped candidate retained invalid zone %q", addrs[0].Zone)
+	}
+}
+
+
+func TestInterruptPacketConnOnContextClosesSocketAndWaits(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	callbackStarted := make(chan struct{})
+	conn := &turnStateTestPacketConn{onClose: func() { close(callbackStarted) }}
+	stop := interruptPacketConnOnContext(ctx, conn)
+
+	cancel()
+	select {
+	case <-callbackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("cancellation callback did not start")
+	}
+	if stop() {
+		t.Fatal("stop() = true after cancellation callback started")
+	}
+	if !conn.closed.Load() {
+		t.Fatal("control socket was not closed by cancellation callback")
+	}
+}
+
+func TestInterruptPacketConnOnContextCanBeStopped(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	conn := &turnStateTestPacketConn{}
+	stop := interruptPacketConnOnContext(ctx, conn)
+
+	if !stop() {
+		t.Fatal("stop() = false before cancellation")
+	}
+	cancel()
+	if conn.closed.Load() {
+		t.Fatal("control socket closed after cancellation callback was stopped")
+	}
+}
