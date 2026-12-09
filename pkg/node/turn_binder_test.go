@@ -404,6 +404,25 @@ func TestResolveTURNServerAddrRejectsInvalidEndpoint(t *testing.T) {
 	}
 }
 
+func TestTurnUDPAddrsFromIPAddrsRetainsDualStackCandidates(t *testing.T) {
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("2001:db8::10")},
+		{IP: net.ParseIP("192.0.2.10")},
+		{IP: net.ParseIP("::ffff:192.0.2.10")},
+		{IP: nil},
+	}
+	got := turnUDPAddrsFromIPAddrs(ips, 3478)
+	if len(got) != 2 {
+		t.Fatalf("got %d candidates, want 2: %v", len(got), got)
+	}
+	if got[0].IP.String() != "2001:db8::10" || got[1].IP.String() != "192.0.2.10" {
+		t.Fatalf("candidate order/normalization = %v, want IPv6 then IPv4", got)
+	}
+	for _, addr := range got {
+		if addr.Port != 3478 { t.Fatalf("candidate port = %d, want 3478", addr.Port) }
+	}
+}
+
 func TestResolveTURNServerAddrsPreservesIPFamilyAndDeduplicatesLiterals(t *testing.T) {
 	for _, tc := range []struct {
 		name, address, wantIP string
