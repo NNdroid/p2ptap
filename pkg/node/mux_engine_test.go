@@ -1197,3 +1197,61 @@ func TestMuxEngineSendRecvTimeoutIncludesPeerLockWait(t *testing.T) {
 		t.Fatalf("sessions has %d entries after lock-wait timeout, want 0", sessionCount)
 	}
 }
+
+
+// TestMuxEngineSendRecvTimeoutCleanupIsBounded verifies that the timeout
+// cleanup path cannot wait forever for a peer lock held by another operation.
+func TestMuxEngineSendRecvTimeoutCleanupIsBounded(t *testing.T) {
+	target := peer.ID("cleanup-contended-peer")
+	nodeCtx, cancelNode := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelNode()
+	pipeA, pipeB := net.Pipe()
+	defer pipeA.Close()
+	defer pipeB.Close()
+	stream := &netStream{conn: pipeA, id: "cleanup-contended", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: nodeCtx})
+	eng.mu.Lock()
+	eng.streams[target] = stream
+	eng.mu.Unlock()
+
+	result := make(chan error, 1)
+	const requestTimeout = 80 * time.Millisecond
+	started := time.Now()
+	go func() {
+		_, err := eng.SendRecv(target, mux.TagEcho, []byte("timeout"), requestTimeout)
+		result <- err
+	}()
+
+	buf := make([]byte, maxFrameLen+mux.HeaderLen)
+	if _, dir, _, _, err := mux.ReadFrame(pipeB, buf); err != nil || dir != mux.DirRequest {
+		t.Fatalf("read request frame: dir=%v err=%v", dir, err)
+	}
+	held := eng.acquirePeerLock(target)
+	select {
+	case err := <-result:
+		eng.releasePeerLock(target, held)
+		if err == nil || !strings.Contains(err.Error(), "request timeout") {
+			t.Fatalf("SendRecv error = %v, want request timeout", err)
+		}
+		if elapsed := time.Since(started); elapsed > requestTimeout+500*time.Millisecond {
+			t.Fatalf("SendRecv returned after %v; cleanup should be bounded", elapsed)
+		}
+	case <-time.After(requestTimeout + muxCleanupLockTimeout + 500*time.Millisecond):
+		eng.releasePeerLock(target, held)
+		t.Fatal("SendRecv remained blocked during timeout cleanup")
+	}
+
+	eng.sessionsMu.Lock()
+	remaining := len(eng.sessions)
+	eng.sessionsMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("sessions has %d entries after timeout cleanup, want 0", remaining)
+	}
+	eng.releasePeerLock(target, held)
+	eng.mu.Lock()
+	_, exists := eng.writeMu[target]
+	eng.mu.Unlock()
+	if exists {
+		t.Fatal("peer lock entry leaked after cleanup waiter and holder release")
+	}
+}
