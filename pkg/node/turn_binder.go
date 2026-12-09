@@ -1079,104 +1079,173 @@ func newTURNControlConnForServer(ctx context.Context, serverAddr string, control
 	})
 }
 
+// interruptPacketConnOnContext closes conn when ctx is cancelled. The
+// returned function reports whether cancellation was prevented; if the callback
+// already started, it waits until the close has completed.
+func interruptPacketConnOnContext(ctx context.Context, conn net.PacketConn) func() bool {
+	callbackDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		close(callbackDone)
+	})
+	return func() bool {
+		if stop() {
+			return true
+		}
+		<-callbackDone
+		return false
+	}
+}
+
+// turnRelayAllocation owns one successful Pion allocation and all sockets
+// required to keep it alive. Failed address attempts close their own resources.
+type turnRelayAllocation struct {
+	client     *turn.Client
+	controlConn net.PacketConn
+	relay      net.PacketConn
+	relayAddr  string
+	multiaddr  multiaddr.Multiaddr
+}
+
+// tryTURNAddressCandidates retries the complete TURN transaction for each
+// resolved endpoint. A successful local bind is not proof that the remote
+// family/path can complete STUN/TURN Allocate.
+func tryTURNAddressCandidates(ctx context.Context, candidates []*net.UDPAddr, attempt func(*net.UDPAddr) error) (*net.UDPAddr, error) {
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no TURN server address candidates")
+	}
+	var failures []string
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if candidate == nil || candidate.IP == nil {
+			failures = append(failures, "invalid TURN address candidate")
+			continue
+		}
+		if err := attempt(candidate); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			failures = append(failures, fmt.Sprintf("%s: %v", candidate, err))
+			continue
+		}
+		return candidate, nil
+	}
+	return nil, fmt.Errorf("TURN allocation failed for all %d address candidate(s): %s", len(candidates), strings.Join(failures, "; "))
+}
+
+func allocateTURNRelayAt(ctx context.Context, remote *net.UDPAddr, cfg *turnConfig, control func(network, address string, c syscall.RawConn) error) (*turnRelayAllocation, error) {
+	network, localAddress, err := turnControlNetwork(remote.IP)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := (&net.ListenConfig{Control: control}).ListenPacket(ctx, network, localAddress)
+	if err != nil {
+		return nil, fmt.Errorf("bind %s control socket: %w", network, err)
+	}
+	var client *turn.Client
+	var relay net.PacketConn
+	cleanup := func() {
+		if relay != nil {
+			_ = relay.Close()
+		}
+		if client != nil {
+			client.Close()
+		}
+		_ = conn.Close()
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return nil, err
+	}
+	turnCfg := turn.ClientConfig{
+		Conn: conn, LoggerFactory: logging.NewDefaultLoggerFactory(),
+		STUNServerAddr: remote.String(), TURNServerAddr: remote.String(),
+		Username: cfg.Username, Password: cfg.Credential,
+	}
+	client, err = turn.NewClient(&turnCfg)
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("create TURN client: %w", err)
+	}
+
+	// Pion's Listen/Allocate API has no context parameter. Closing the
+	// attempt-local control socket on cancellation interrupts its pending
+	// transaction; wait for the callback before deciding whether ownership
+	// of a successful allocation can be returned to the caller.
+	stopCancellation := interruptPacketConnOnContext(ctx, conn)
+	if err = client.Listen(); err != nil {
+		cancelStopped := stopCancellation()
+		cleanup()
+		if !cancelStopped && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("TURN listener: %w", err)
+	}
+	relay, err = client.Allocate()
+	cancelStopped := stopCancellation()
+	if !cancelStopped {
+		cleanup()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("TURN allocation interrupted by context cancellation")
+	}
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("TURN allocation: %w", err)
+	}
+	udpRelay, ok := relay.LocalAddr().(*net.UDPAddr)
+	if !ok || udpRelay.IP == nil || udpRelay.Port < 1 {
+		addr := relay.LocalAddr()
+		cleanup()
+		return nil, fmt.Errorf("unexpected TURN relay address %T (%v)", addr, addr)
+	}
+	ipPrefix := "/ip4/"
+	if udpRelay.IP.To4() == nil { ipPrefix = "/ip6/" }
+	ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("%s%s/udp/%d/quic-v1", ipPrefix, udpRelay.IP.String(), udpRelay.Port))
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("build relay multiaddr: %w", err)
+	}
+	return &turnRelayAllocation{client: client, controlConn: conn, relay: relay, relayAddr: udpRelay.String(), multiaddr: ma}, nil
+}
+
+func allocateTURNRelayWithFallback(ctx context.Context, serverAddr string, cfg *turnConfig, control func(network, address string, c syscall.RawConn) error) (*turnRelayAllocation, error) {
+	candidates, err := resolveTURNServerAddrs(ctx, serverAddr, control)
+	if err != nil { return nil, err }
+	var allocation *turnRelayAllocation
+	_, err = tryTURNAddressCandidates(ctx, candidates, func(candidate *net.UDPAddr) error {
+		current, attemptErr := allocateTURNRelayAt(ctx, candidate, cfg, control)
+		if attemptErr != nil { return attemptErr }
+		allocation = current
+		return nil
+	})
+	if err != nil { return nil, err }
+	return allocation, nil
+}
+
+
 func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.Multiaddr, error) {
 	cfg, err := parseTurnURL(serverURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse TURN URL: %w", err)
-	}
+	if err != nil { return nil, fmt.Errorf("parse TURN URL: %w", err) }
 
 	// Resolve and bind using this Node's immutable socket policy. This also
 	// pins DNS lookups to the same physical-network protection policy.
 	nodeCfg := n.config()
 	control := GetSocketControlHookForOverlay("", nodeCfg.TapIP, nodeCfg.TapIPv6)
-	conn, resolvedServerAddr, err := newTURNControlConnForServer(ctx, cfg.ServerAddr, control)
-	if err != nil {
-		return nil, err
-	}
+	allocation, err := allocateTURNRelayWithFallback(ctx, cfg.ServerAddr, cfg, control)
+	if err != nil { return nil, err }
 
-	turnCfg := turn.ClientConfig{
-		Conn:           conn,
-		LoggerFactory:  logging.NewDefaultLoggerFactory(),
-		STUNServerAddr: resolvedServerAddr,
-		TURNServerAddr: resolvedServerAddr,
-		Username:       cfg.Username,
-		Password:       cfg.Credential,
-	}
-
-	client, err := turn.NewClient(&turnCfg)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("create TURN client: %w", err)
-	}
-
-	if err := client.Listen(); err != nil {
-		client.Close()
-		conn.Close()
-		return nil, fmt.Errorf("TURN listener: %w", err)
-	}
-
-	relay, err := client.Allocate()
-	if err != nil {
-		client.Close()
-		conn.Close()
-		return nil, fmt.Errorf("TURN allocation: %w", err)
-	}
-
-	relayAddr := relay.LocalAddr()
-	relayAddrStr := relayAddr.String()
-
-	// Extract IP and port from net.Addr
-	var relayIP string
-	var relayPort string
-	if udpAddr, ok := relayAddr.(*net.UDPAddr); ok {
-		relayIP = udpAddr.IP.String()
-		relayPort = strconv.Itoa(udpAddr.Port)
-	}
-
-	if relayIP == "" || relayPort == "" {
-		_ = relay.Close()
-		client.Close()
-		_ = conn.Close()
-		return nil, fmt.Errorf("failed to extract relay IP:port from %s", relayAddrStr)
-	}
-
-	// Build multiaddr with correct IP family prefix and /quic-v1 suffix
-	udpRelay, ok := relayAddr.(*net.UDPAddr)
-	if !ok {
-		_ = relay.Close()
-		client.Close()
-		_ = conn.Close()
-		return nil, fmt.Errorf("unexpected relay address type %T (expected *net.UDPAddr)", relayAddr)
-	}
-	ipPrefix := "/ip4/"
-	if udpRelay.IP.To4() == nil {
-		ipPrefix = "/ip6/"
-	}
-	ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("%s%s/udp/%s/quic-v1", ipPrefix, relayIP, relayPort))
-	if err != nil {
-		_ = relay.Close()
-		client.Close()
-		_ = conn.Close()
-		return nil, fmt.Errorf("build multiaddr: %w", err)
-	}
-
+	ma, relayAddrStr := allocation.multiaddr, allocation.relayAddr
 	log.Info("TURN relay allocated: %s (relay=%s)", ma.String(), relayAddrStr)
-
-	// If this allocation reuses the previous relayed endpoint, detach its
-	// listener before replacing the PacketConn stored behind that endpoint.
-	// Otherwise libp2p could retain a listener bound to the old closed socket.
 	if oldRelay, exists := n.turnState.getRelayConn(relayAddrStr); exists {
 		_ = oldRelay.Close()
 		n.CloseListenAddrs(ma)
 	}
-
-	// Store connection for OverrideListenUDP using "ip:port" key format
-	// matching laddr.String() in the OverrideListenUDP callback
-	n.turnState.addRelayConn(relayAddrStr, serverURL, relay)
-
-	// Store client and its control conn for permission refresh (keyed by server URL)
-	n.turnState.addClient(serverURL, client, conn)
-
+	n.turnState.addRelayConn(relayAddrStr, serverURL, allocation.relay)
+	n.turnState.addClient(serverURL, allocation.client, allocation.controlConn)
 	return []multiaddr.Multiaddr{ma}, nil
 }
 
