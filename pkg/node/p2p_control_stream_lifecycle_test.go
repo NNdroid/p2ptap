@@ -10,6 +10,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	ma "github.com/multiformats/go-multiaddr"
 
 	mux "p2ptap/pkg/mux"
 )
@@ -24,9 +25,11 @@ func (s *lifecycleLogicalStream) Conn() network.Conn { return s.conn }
 type lifecycleLogicalConn struct {
 	*netConn
 	remote peer.ID
+	addr   ma.Multiaddr
 }
 
 func (c *lifecycleLogicalConn) RemotePeer() peer.ID { return c.remote }
+func (c *lifecycleLogicalConn) RemoteMultiaddr() ma.Multiaddr { return c.addr }
 
 func TestMuxEngineDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
 	target := peer.ID("boot-relay-peer")
@@ -180,4 +183,109 @@ func TestMuxEngineSendRecvTimeoutEvictsUnsharedStream(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("timed-out unshared mux stream remained in the cache")
+}
+
+
+func TestMuxEngineDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
+	target := peer.ID("replaced-peer")
+	addr, err := ma.NewMultiaddr("/ip4/192.0.2.10/tcp/4001")
+	if err != nil { t.Fatal(err) }
+	oldA, oldB := net.Pipe()
+	defer oldB.Close()
+	newA, newB := net.Pipe()
+	defer newA.Close()
+	defer newB.Close()
+	oldStream := &lifecycleLogicalStream{
+		Stream: &netStream{conn: oldA, id: "old", protoID: mux.ControlProtocolID},
+		conn: &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr},
+	}
+	newStream := &lifecycleLogicalStream{
+		Stream: &netStream{conn: newA, id: "new", protoID: mux.ControlProtocolID},
+		conn: &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr},
+	}
+	engine := newMuxEngine(&Node{ctx: context.Background()})
+	engine.mu.Lock()
+	engine.streams[target] = oldStream
+	engine.mu.Unlock()
+	held := engine.acquirePeerLock(target)
+	result := make(chan bool, 1)
+	go func() { result <- engine.DropConnStreams(target, &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr}) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		engine.mu.Lock()
+		entry := engine.writeMu[target]
+		refs := 0
+		if entry != nil { refs = entry.refs }
+		engine.mu.Unlock()
+		if refs >= 2 { break }
+		if time.Now().After(deadline) {
+			engine.releasePeerLock(target, held)
+			t.Fatal("DropConnStreams did not pin the peer lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	engine.mu.Lock()
+	engine.streams[target] = newStream
+	engine.mu.Unlock()
+	select {
+	case dropped := <-result:
+		if !dropped { t.Fatal("DropConnStreams did not report the matching dead connection") }
+	case <-time.After(peerInvalidateWaitTimeout + time.Second):
+		t.Fatal("DropConnStreams did not finish after its bounded lock wait")
+	}
+	engine.releasePeerLock(target, held)
+	engine.mu.Lock()
+	got := engine.streams[target]
+	engine.mu.Unlock()
+	if got != newStream { t.Fatal("DropConnStreams removed the replacement stream") }
+	if _, err := newA.Write([]byte("x")); err != nil { t.Fatalf("replacement stream was closed: %v", err) }
+	buf := make([]byte, 1)
+	if _, err := newB.Read(buf); err != nil { t.Fatalf("replacement stream is unusable: %v", err) }
+}
+
+func TestLSAPoolDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
+	target := peer.ID("replaced-peer")
+	addr, err := ma.NewMultiaddr("/ip4/192.0.2.11/tcp/4001")
+	if err != nil { t.Fatal(err) }
+	oldA, oldB := net.Pipe()
+	defer oldB.Close()
+	newA, newB := net.Pipe()
+	defer newA.Close()
+	defer newB.Close()
+	oldStream := &lifecycleLogicalStream{
+		Stream: &netStream{conn: oldA, id: "old", protoID: protocol.ID("/p2ptap/test/1.0.0")},
+		conn: &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr},
+	}
+	newStream := &lifecycleLogicalStream{
+		Stream: &netStream{conn: newA, id: "new", protoID: protocol.ID("/p2ptap/test/1.0.0")},
+		conn: &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr},
+	}
+	pool := newTestStreamPool()
+	pool.mu.Lock()
+	pool.streams[target] = oldStream
+	pool.writeMu[target] = &sync.Mutex{}
+	lock := pool.writeMu[target]
+	pool.mu.Unlock()
+	lock.Lock()
+	result := make(chan bool, 1)
+	go func() { result <- pool.DropConnStreams(target, &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr}) }()
+	time.Sleep(50 * time.Millisecond)
+	pool.mu.Lock()
+	pool.streams[target] = newStream
+	pool.mu.Unlock()
+	select {
+	case dropped := <-result:
+		if !dropped { t.Fatal("DropConnStreams did not report the matching dead connection") }
+	case <-time.After(peerInvalidateWaitTimeout + time.Second):
+		lock.Unlock()
+		t.Fatal("LSA DropConnStreams did not finish after its bounded lock wait")
+	}
+	lock.Unlock()
+	pool.mu.Lock()
+	got := pool.streams[target]
+	pool.mu.Unlock()
+	if got != newStream { t.Fatal("LSA DropConnStreams removed the replacement stream") }
+	if _, err := newA.Write([]byte("x")); err != nil { t.Fatalf("replacement stream was closed: %v", err) }
+	buf := make([]byte, 1)
+	if _, err := newB.Read(buf); err != nil { t.Fatalf("replacement stream is unusable: %v", err) }
 }
