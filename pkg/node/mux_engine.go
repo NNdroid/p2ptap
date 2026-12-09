@@ -450,7 +450,7 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		// taking this lock before removing the session therefore tells us
 		// whether the response won the race. Preserve it even if select chose
 		// ctx.Done while both cases became ready together.
-		m.Lock()
+		m = e.acquirePeerLock(target)
 		e.sessionsMu.Lock()
 		delete(e.sessions, reqID)
 		var lateResp []byte

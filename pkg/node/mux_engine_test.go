@@ -64,7 +64,6 @@ func (c *netConn) IsClosed() bool                                    { return fa
 func (c *netConn) String() string                                    { return "netconn" }
 func (c *netConn) As(_ any) bool                                     { return false }
 
-
 func TestMuxEnginePeerWriteLockReleasedAfterUse(t *testing.T) {
 	eng := newMuxEngine(&Node{})
 	target := peer.ID("churned-peer")
