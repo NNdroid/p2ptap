@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"net"
-	"syscall"
 	"testing"
 
 	"p2ptap/pkg/config"
