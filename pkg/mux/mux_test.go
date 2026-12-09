@@ -115,7 +115,7 @@ func TestReadFrameGrowsForJumboPayload(t *testing.T) {
 
 	scratch := make([]byte, 16<<10)
 	originalCap := cap(scratch)
-	tag, dir, reqID, got, err := ReadFrame(&wire, scratch)
+	tag, dir, reqID, got, err := ReadFrameGrow(&wire, scratch)
 	if err != nil {
 		t.Fatalf("ReadFrame rejected max-size payload with small scratch: %v", err)
 	}
@@ -127,6 +127,20 @@ func TestReadFrameGrowsForJumboPayload(t *testing.T) {
 	}
 	if cap(scratch) != originalCap || originalCap >= MaxPayloadLen {
 		t.Fatalf("scratch capacity changed or was oversized: before=%d after=%d", originalCap, cap(scratch))
+	}
+}
+
+// TestReadFrameKeepsConfiguredBufferLimit verifies the legacy ReadFrame API
+// remains strict: callers such as the boot server that pass a fixed-size
+// buffer do not silently start accepting larger frames.
+func TestReadFrameKeepsConfiguredBufferLimit(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5A}, 32<<10)
+	var wire bytes.Buffer
+	if _, err := WriteFrame(&wire, TagMeta, DirRequest, 1, payload); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	if _, _, _, _, err := ReadFrame(&wire, make([]byte, 16<<10)); err == nil {
+		t.Fatal("ReadFrame accepted a frame larger than its configured buffer")
 	}
 }
 
