@@ -145,12 +145,8 @@ func (p *lsaStreamPool) WithStream(target peer.ID, fn func(s network.Stream) err
 	if p == nil {
 		return false
 	}
-	p.mu.Lock()
-	m := p.peerMuLocked(target)
-	p.mu.Unlock()
-
-	m.Lock()
-	defer m.Unlock()
+	m := p.acquirePeerLock(target)
+	defer p.releasePeerLock(target, m)
 
 	s := p.getOrOpenLocked(target)
 	if s == nil {
