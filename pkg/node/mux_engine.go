@@ -24,6 +24,7 @@ type muxEngine struct {
 	mu      sync.Mutex
 	streams map[peer.ID]network.Stream
 	writeMu map[peer.ID]*peerWriteLock
+	closed  bool // guards outbound stream admission after InvalidateAll begins
 
 	sessionsMu sync.Mutex
 	sessions   map[uint32]*muxSession
@@ -159,6 +160,10 @@ func (e *muxEngine) releasePeerLockRef(target peer.ID, m *peerWriteLock) {
 
 func (e *muxEngine) getOrOpenLocked(ctx context.Context, target peer.ID) network.Stream {
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
 	s, ok := e.streams[target]
 	e.mu.Unlock()
 	if ok {
@@ -171,12 +176,26 @@ func (e *muxEngine) getOrOpenLocked(ctx context.Context, target peer.ID) network
 		return nil
 	}
 
+	if !e.cacheStream(target, s) {
+		return nil
+	}
+	return s
+}
+
+// cacheStream publishes an outbound stream only while the engine is accepting
+// new streams. If shutdown wins the race with an in-flight open, reset the
+// unpublishable stream instead of letting it escape InvalidateAll's snapshot.
+func (e *muxEngine) cacheStream(target peer.ID, s network.Stream) bool {
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		_ = s.Reset()
+		return false
+	}
 	e.streams[target] = s
 	e.mu.Unlock()
-
 	go e.handleStream(s, target)
-	return s
+	return true
 }
 
 // handleControlStream is the stream handler for /p2ptap/ctrl/1.0.0.
@@ -732,6 +751,7 @@ func (e *muxEngine) InvalidateAll() {
 		return
 	}
 	e.mu.Lock()
+	e.closed = true
 	targets := make([]peer.ID, 0, len(e.streams))
 	for id := range e.streams {
 		targets = append(targets, id)
