@@ -17,10 +17,17 @@ import (
 
 type lifecycleLogicalStream struct {
 	network.Stream
-	conn network.Conn
+	conn       network.Conn
+	connCalled chan struct{}
+	connOnce   sync.Once
 }
 
-func (s *lifecycleLogicalStream) Conn() network.Conn { return s.conn }
+func (s *lifecycleLogicalStream) Conn() network.Conn {
+	if s.connCalled != nil {
+		s.connOnce.Do(func() { close(s.connCalled) })
+	}
+	return s.conn
+}
 
 type lifecycleLogicalConn struct {
 	*netConn
@@ -198,6 +205,7 @@ func TestMuxEngineDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 	oldStream := &lifecycleLogicalStream{
 		Stream: &netStream{conn: oldA, id: "old", protoID: mux.ControlProtocolID},
 		conn: &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr},
+		connCalled: make(chan struct{}),
 	}
 	newStream := &lifecycleLogicalStream{
 		Stream: &netStream{conn: newA, id: "new", protoID: mux.ControlProtocolID},
@@ -255,6 +263,7 @@ func TestLSAPoolDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 	oldStream := &lifecycleLogicalStream{
 		Stream: &netStream{conn: oldA, id: "old", protoID: protocol.ID("/p2ptap/test/1.0.0")},
 		conn: &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr},
+		connCalled: make(chan struct{}),
 	}
 	newStream := &lifecycleLogicalStream{
 		Stream: &netStream{conn: newA, id: "new", protoID: protocol.ID("/p2ptap/test/1.0.0")},
@@ -269,7 +278,12 @@ func TestLSAPoolDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 	lock.Lock()
 	result := make(chan bool, 1)
 	go func() { result <- pool.DropConnStreams(target, &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr}) }()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-oldStream.connCalled:
+	case <-time.After(time.Second):
+		lock.Unlock()
+		t.Fatal("LSA DropConnStreams did not inspect the original stream")
+	}
 	pool.mu.Lock()
 	pool.streams[target] = newStream
 	pool.mu.Unlock()
