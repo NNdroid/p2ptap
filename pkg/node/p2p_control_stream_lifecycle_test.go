@@ -216,6 +216,12 @@ func TestMuxEngineDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 	engine.streams[target] = oldStream
 	engine.mu.Unlock()
 	held := engine.acquirePeerLock(target)
+	heldReleased := false
+	defer func() {
+		if !heldReleased {
+			engine.releasePeerLock(target, held)
+		}
+	}()
 	result := make(chan bool, 1)
 	go func() { result <- engine.DropConnStreams(target, &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr}) }()
 	deadline := time.Now().Add(time.Second)
@@ -242,13 +248,23 @@ func TestMuxEngineDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 		t.Fatal("DropConnStreams did not finish after its bounded lock wait")
 	}
 	engine.releasePeerLock(target, held)
+	heldReleased = true
 	engine.mu.Lock()
 	got := engine.streams[target]
 	engine.mu.Unlock()
 	if got != newStream { t.Fatal("DropConnStreams removed the replacement stream") }
-	if _, err := newA.Write([]byte("x")); err != nil { t.Fatalf("replacement stream was closed: %v", err) }
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := newA.Write([]byte("x"))
+		writeDone <- err
+	}()
 	buf := make([]byte, 1)
-	if _, err := newB.Read(buf); err != nil { t.Fatalf("replacement stream is unusable: %v", err) }
+	if _, err := newB.Read(buf); err != nil {
+		t.Fatalf("replacement stream is unusable: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("replacement stream was closed: %v", err)
+	}
 }
 
 func TestLSAPoolDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
