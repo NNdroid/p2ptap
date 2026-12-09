@@ -421,7 +421,8 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		gotLateResp := false
 		streamClosed := false
 		select {
-		case lateResp, respOK := <-sess.respCh:
+		case resp, respOK := <-sess.respCh:
+			lateResp = resp
 			gotLateResp = respOK
 			streamClosed = !respOK
 		default:
