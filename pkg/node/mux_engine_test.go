@@ -1227,6 +1227,7 @@ func TestMuxEngineSendRecvTimeoutCleanupIsBounded(t *testing.T) {
 		t.Fatalf("read request frame: dir=%v err=%v", dir, err)
 	}
 	held := eng.acquirePeerLock(target)
+	defer eng.releasePeerLock(target, held)
 	select {
 	case err := <-result:
 		if err == nil || !strings.Contains(err.Error(), "request timeout") {
@@ -1236,7 +1237,6 @@ func TestMuxEngineSendRecvTimeoutCleanupIsBounded(t *testing.T) {
 			t.Fatalf("SendRecv returned after %v; cleanup should be bounded", elapsed)
 		}
 	case <-time.After(requestTimeout + muxCleanupLockTimeout + 500*time.Millisecond):
-		eng.releasePeerLock(target, held)
 		t.Fatal("SendRecv remained blocked during timeout cleanup")
 	}
 
@@ -1246,7 +1246,6 @@ func TestMuxEngineSendRecvTimeoutCleanupIsBounded(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("sessions has %d entries after timeout cleanup, want 0", remaining)
 	}
-	eng.releasePeerLock(target, held)
 	eng.mu.Lock()
 	_, exists := eng.writeMu[target]
 	eng.mu.Unlock()
