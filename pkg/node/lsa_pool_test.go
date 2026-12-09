@@ -84,8 +84,12 @@ func TestInvalidateBoundedAgainstStuckOwner(t *testing.T) {
 	pool.streams[target] = st
 
 	stop := make(chan struct{})
-	go func() { <-stop; pool.releasePeerLock(target, m) }()
-	defer close(stop)
+	ownerDone := make(chan struct{})
+	go func() {
+		<-stop
+		pool.releasePeerLock(target, m)
+		close(ownerDone)
+	}()
 
 	done := make(chan time.Duration, 1)
 	go func() {
@@ -100,8 +104,12 @@ func TestInvalidateBoundedAgainstStuckOwner(t *testing.T) {
 			t.Fatalf("Invalidate exceeded its documented bound: %v", d)
 		}
 	case <-time.After(maxWait):
+		close(stop)
+		<-ownerDone
 		t.Fatal("Invalidate never returned against a stuck owner — Stop() would hang forever")
 	}
+	close(stop)
+	<-ownerDone
 }
 
 
