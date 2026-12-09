@@ -1,10 +1,13 @@
 package node
 
 import (
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/pion/transport/v3"
 )
 
 func TestProtectNetDialTCPHonorsLocalAddress(t *testing.T) {
