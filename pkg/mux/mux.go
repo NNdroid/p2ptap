@@ -55,9 +55,9 @@ const HeaderLen = 10 // 4B frameLen + 1B tag + 1B dir + 4B reqID
 const DataHeaderLen = 5 // 4B frameLen + 1B kind
 
 // MaxPayloadLen bounds the payload of a control-channel mux frame. It matches
-// the node's per-frame limit (framing.maxFrameLen, 1 MiB). ReadFrameGrow
-// enforces this protocol ceiling independently of its reusable scratch-buffer
-// size and allocates a temporary frame buffer only when needed.
+// the node's per-frame limit (framing.maxFrameLen, 1 MiB). ReadFrame enforces
+// this protocol ceiling independently of its reusable scratch-buffer size and
+// allocates a temporary frame buffer only when a frame exceeds that capacity.
 const MaxPayloadLen = 1 << 20
 
 // MaxDataFramePayload bounds a data-channel payload to what a peer's reader
@@ -112,40 +112,23 @@ func writeAll(w io.Writer, data []byte) (int, error) {
 	return written, nil
 }
 
-// ReadFrame reads a control-channel mux frame from r into the supplied
-// frame-sized buffer. Frames larger than the supplied buffer are rejected.
+// ReadFrame reads a control-channel mux frame from r.
 func ReadFrame(r io.Reader, buf []byte) (tag uint8, dir uint8, reqID uint32, payload []byte, err error) {
-	if len(buf) < 4 {
-		return 0, 0, 0, nil, fmt.Errorf("mux: read buffer too small: %d < 4", len(buf))
-	}
-	return readFrame(r, buf[4:], uint32(len(buf)-4), false)
-}
-
-// ReadFrameGrow reads a control-channel mux frame using a reusable scratch
-// buffer. Frames larger than its capacity get a one-shot allocation up to
-// MaxPayloadLen; the caller's scratch buffer is never grown or replaced. This
-// keeps large-frame support without making long-lived streams retain jumbo
-// buffers. The returned payload aliases either scratch or that temporary
-// allocation and must be consumed or copied before the next read.
-func ReadFrameGrow(r io.Reader, scratch []byte) (tag uint8, dir uint8, reqID uint32, payload []byte, err error) {
-	const maxFrameLen = MaxPayloadLen + HeaderLen - 4
-	return readFrame(r, scratch, maxFrameLen, true)
-}
-
-func readFrame(r io.Reader, scratch []byte, maxFrameLen uint32, grow bool) (tag uint8, dir uint8, reqID uint32, payload []byte, err error) {
+	// Keep the length prefix on the stack so buf can be a small reusable
+	// scratch area sized for ordinary control frames. A jumbo frame gets a
+	// one-shot allocation; the caller's scratch buffer is never grown or
+	// replaced, so an otherwise-idle stream does not retain a 1 MiB buffer.
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		return 0, 0, 0, nil, err
 	}
 	frameLen := binary.BigEndian.Uint32(lenBuf[:])
+	const maxFrameLen = MaxPayloadLen + HeaderLen - 4
 	if frameLen < HeaderLen-4 || frameLen > maxFrameLen {
 		return 0, 0, 0, nil, fmt.Errorf("mux: invalid frame length %d", frameLen)
 	}
-	if uint64(len(scratch)) < uint64(frameLen) && !grow {
-		return 0, 0, 0, nil, fmt.Errorf("mux: invalid frame length %d (buffer capacity %d)", frameLen, len(scratch))
-	}
 
-	frame := scratch
+	frame := buf
 	if uint64(cap(frame)) < uint64(frameLen) {
 		frame = make([]byte, int(frameLen))
 	} else {

@@ -177,7 +177,7 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 			}
 		}()
 	}
-	// Most control frames fit in a small scratch buffer. mux.ReadFrame enforces
+	// Most control frames fit in a small scratch buffer. mux.ReadFrameGrow enforces
 	// the full 1 MiB protocol limit and uses a temporary allocation for a jumbo
 	// frame, without retaining that allocation for the lifetime of this stream.
 	const muxControlReadBufferLen = 16 << 10
