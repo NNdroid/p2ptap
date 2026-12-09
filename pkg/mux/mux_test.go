@@ -103,6 +103,33 @@ func TestWriteReadDataFrameRoundTrip(t *testing.T) {
 	}
 }
 
+// TestReadFrameGrowsForJumboPayload verifies a frame larger than the
+// reusable scratch buffer is still accepted up to the protocol limit. The
+// caller's scratch remains small; the jumbo backing array is temporary.
+func TestReadFrameGrowsForJumboPayload(t *testing.T) {
+	payload := bytes.Repeat([]byte{0xA5}, MaxPayloadLen)
+	var wire bytes.Buffer
+	if _, err := WriteFrame(&wire, TagLSA, DirBroadcast, 99, payload); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+
+	scratch := make([]byte, 16<<10)
+	originalCap := cap(scratch)
+	tag, dir, reqID, got, err := ReadFrame(&wire, scratch)
+	if err != nil {
+		t.Fatalf("ReadFrame rejected max-size payload with small scratch: %v", err)
+	}
+	if tag != TagLSA || dir != DirBroadcast || reqID != 99 {
+		t.Fatalf("header = (%d, %d, %d), want (%d, %d, 99)", tag, dir, reqID, TagLSA, DirBroadcast)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+	if cap(scratch) != originalCap || originalCap >= MaxPayloadLen {
+		t.Fatalf("scratch capacity changed or was oversized: before=%d after=%d", originalCap, cap(scratch))
+	}
+}
+
 // TestReadFrameInvalidFrameLen verifies that ReadFrame rejects frames
 // with a length less than the minimum header (6 bytes).
 func TestReadFrameInvalidFrameLen(t *testing.T) {

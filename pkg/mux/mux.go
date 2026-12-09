@@ -55,11 +55,9 @@ const HeaderLen = 10 // 4B frameLen + 1B tag + 1B dir + 4B reqID
 const DataHeaderLen = 5 // 4B frameLen + 1B kind
 
 // MaxPayloadLen bounds the payload of a control-channel mux frame. It matches
-// the node's per-frame limit (framing.maxFrameLen, 1 MiB), which is also the
-// size the control-channel reader buffer is provisioned at — so a larger
-// payload would be rejected there as "invalid frame length" and tear down the
-// stream. Failing here instead reports the error at the point it is actually
-// actionable, rather than as a confusing peer-side stream reset one RTT later.
+// the node's per-frame limit (framing.maxFrameLen, 1 MiB). ReadFrame enforces
+// this protocol ceiling independently of its reusable scratch-buffer size and
+// allocates a temporary frame buffer only when a frame exceeds that capacity.
 const MaxPayloadLen = 1 << 20
 
 // MaxDataFramePayload bounds a data-channel payload to what a peer's reader
@@ -116,20 +114,33 @@ func writeAll(w io.Writer, data []byte) (int, error) {
 
 // ReadFrame reads a control-channel mux frame from r.
 func ReadFrame(r io.Reader, buf []byte) (tag uint8, dir uint8, reqID uint32, payload []byte, err error) {
-	if _, err := io.ReadFull(r, buf[:4]); err != nil {
+	// Keep the length prefix on the stack so buf can be a small reusable
+	// scratch area sized for ordinary control frames. A jumbo frame gets a
+	// one-shot allocation; the caller's scratch buffer is never grown or
+	// replaced, so an otherwise-idle stream does not retain a 1 MiB buffer.
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		return 0, 0, 0, nil, err
 	}
-	frameLen := binary.BigEndian.Uint32(buf[:4])
-	if frameLen < 6 || frameLen > uint32(len(buf)-4) {
+	frameLen := binary.BigEndian.Uint32(lenBuf[:])
+	const maxFrameLen = MaxPayloadLen + HeaderLen - 4
+	if frameLen < HeaderLen-4 || frameLen > maxFrameLen {
 		return 0, 0, 0, nil, fmt.Errorf("mux: invalid frame length %d", frameLen)
 	}
-	if _, err := io.ReadFull(r, buf[4:4+frameLen]); err != nil {
+
+	frame := buf
+	if uint64(cap(frame)) < uint64(frameLen) {
+		frame = make([]byte, int(frameLen))
+	} else {
+		frame = frame[:int(frameLen)]
+	}
+	if _, err := io.ReadFull(r, frame); err != nil {
 		return 0, 0, 0, nil, err
 	}
-	tag = buf[4]
-	dir = buf[5]
-	reqID = binary.BigEndian.Uint32(buf[6:10])
-	payload = buf[10 : 4+frameLen]
+	tag = frame[0]
+	dir = frame[1]
+	reqID = binary.BigEndian.Uint32(frame[2:6])
+	payload = frame[6:]
 	return
 }
 
