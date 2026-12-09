@@ -1017,3 +1017,49 @@ func TestMuxEngineSendRecvPrefersResponseAtCancellationBoundary(t *testing.T) {
 		pipeB.Close()
 	}
 }
+
+// TestMuxEngineSendRecvReturnsWhenStreamCloses verifies that a pending
+// request is failed as soon as its underlying mux stream reaches EOF, rather
+// than waiting for the request's full timeout.
+func TestMuxEngineSendRecvReturnsWhenStreamCloses(t *testing.T) {
+	target := peer.ID("target-peer")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pipeA, pipeB := net.Pipe()
+	defer pipeA.Close()
+	defer pipeB.Close()
+
+	s := &netStream{conn: pipeA, id: "s1", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: ctx})
+	eng.mu.Lock()
+	eng.streams[target] = s
+	eng.mu.Unlock()
+	go eng.handleStream(s, target)
+
+	go func() {
+		buf := make([]byte, maxFrameLen+mux.HeaderLen)
+		if _, _, _, _, err := mux.ReadFrame(pipeB, buf); err == nil {
+			_ = pipeB.Close()
+		}
+	}()
+
+	started := time.Now()
+	_, err := eng.SendRecv(target, mux.TagEcho, []byte("request"), 5*time.Second)
+	if err == nil {
+		t.Fatal("SendRecv should fail when the mux stream closes")
+	}
+	if !strings.Contains(err.Error(), "stream closed") {
+		t.Fatalf("error = %v, want stream-closed error", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("SendRecv took %v after stream closure, want prompt failure", elapsed)
+	}
+
+	eng.sessionsMu.Lock()
+	remaining := len(eng.sessions)
+	eng.sessionsMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("sessions has %d entries after stream closure, want 0", remaining)
+	}
+}
