@@ -41,8 +41,6 @@ func newTestStreamPool() *lsaStreamPool {
 func TestInvalidateSelfHealsParkedStreamOwner(t *testing.T) {
 	pool := newTestStreamPool()
 	target := peer.ID("parked-owner-peer")
-	m := &lsaPeerLock{}
-	pool.writeMu[target] = m
 	st := &parkedStream{closeCh: make(chan struct{})}
 	pool.streams[target] = st
 
