@@ -1260,3 +1260,73 @@ func TestMuxEngineSendRecvTimeoutCleanupIsBounded(t *testing.T) {
 		t.Fatal("peer lock entry leaked after cleanup waiter and holder release")
 	}
 }
+
+
+func TestMuxEngineInvalidateDoesNotCloseReplacement(t *testing.T) {
+	target := peer.ID("invalidate-replacement-peer")
+	oldA, oldB := net.Pipe()
+	defer oldB.Close()
+	newA, newB := net.Pipe()
+	defer newA.Close()
+	defer newB.Close()
+	oldStream := &netStream{conn: oldA, id: "old", protoID: mux.ControlProtocolID}
+	newStream := &netStream{conn: newA, id: "new", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: context.Background()})
+	eng.mu.Lock()
+	eng.streams[target] = oldStream
+	eng.mu.Unlock()
+
+	held := eng.acquirePeerLock(target)
+	result := make(chan struct{})
+	go func() {
+		eng.Invalidate(target)
+		close(result)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		eng.mu.Lock()
+		entry := eng.writeMu[target]
+		refs := 0
+		if entry != nil {
+			refs = entry.refs
+		}
+		eng.mu.Unlock()
+		if refs >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			eng.releasePeerLock(target, held)
+			t.Fatal("Invalidate did not pin the peer lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	eng.mu.Lock()
+	eng.streams[target] = newStream
+	eng.mu.Unlock()
+	select {
+	case <-result:
+	case <-time.After(peerInvalidateWaitTimeout + time.Second):
+		t.Fatal("Invalidate did not finish after its bounded lock wait")
+	}
+	eng.releasePeerLock(target, held)
+
+	eng.mu.Lock()
+	got := eng.streams[target]
+	eng.mu.Unlock()
+	if got != newStream {
+		t.Fatal("Invalidate removed the replacement stream")
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := newA.Write([]byte("x"))
+		writeDone <- err
+	}()
+	buf := make([]byte, 1)
+	if _, err := newB.Read(buf); err != nil {
+		t.Fatalf("replacement stream is unusable: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("replacement stream was closed: %v", err)
+	}
+}

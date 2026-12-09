@@ -220,6 +220,7 @@ func (p *lsaStreamPool) Invalidate(target peer.ID) {
 	}
 	p.mu.Lock()
 	m, ok := p.writeMu[target]
+	s := p.streams[target]
 	p.mu.Unlock()
 	if !ok {
 		return
@@ -239,11 +240,15 @@ func (p *lsaStreamPool) Invalidate(target peer.ID) {
 		// entry, and the owner's own error path re-runs closeLocked (a no-op).
 		// A stream opened LATER by another caller must hold m, so it can only
 		// appear after this point — and must NOT be closed by us.
-		p.closeLocked(target)
+		if s != nil {
+			p.closeStreamIfCurrent(target, s)
+		}
 		return
 	}
 	defer m.Unlock()
-	p.closeLocked(target)
+	if s != nil {
+		p.closeStreamIfCurrent(target, s)
+	}
 }
 
 // DropConnStreams drops the peer's cached control stream only if it is pinned to
