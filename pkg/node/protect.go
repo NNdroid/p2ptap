@@ -239,6 +239,13 @@ func isVirtualInterface(name string) bool {
 // 127.0.0.1 traffic out the physical adapter and fail with "address not valid
 // in its context" (or "unreachable network").
 func shouldProtect(address string) bool {
+	return shouldProtectWithOverlay(address, isOverlayIPAddress)
+}
+
+// shouldProtectWithOverlay applies the socket-protection policy using the
+// overlay matcher owned by the caller. A Node must not consult package-global
+// overlay CIDRs: multiple Nodes can have different TAP prefixes in one process.
+func shouldProtectWithOverlay(address string, isOverlay func(string) bool) bool {
 	host := address
 	if h, _, err := net.SplitHostPort(address); err == nil {
 		host = h
@@ -254,7 +261,7 @@ func shouldProtect(address string) bool {
 	// on Android. A socket dialing a mesh peer must be captured by the TAP,
 	// not forced onto the physical adapter. Without this check before the
 	// Android return, overlay IPs on Android would be incorrectly pinned.
-	if isOverlayIPAddress(address) {
+	if isOverlay != nil && isOverlay(address) {
 		return false
 	}
 	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
@@ -273,8 +280,21 @@ func shouldProtect(address string) bool {
 // that binds outbound P2P transport sockets to the physical network interface,
 // preventing routing loops when TAP interface is configured as default gateway.
 func GetSocketControlHook(wanIfName string) func(network, address string, c syscall.RawConn) error {
+	return getSocketControlHook(wanIfName, isOverlayIPAddress)
+}
+
+// GetSocketControlHookForOverlay creates a socket-protection hook scoped to
+// one Node's configured TAP prefixes. The returned closure owns an immutable
+// prefix snapshot, so constructing another Node cannot change this Node's
+// overlay-vs-physical routing decision.
+func GetSocketControlHookForOverlay(wanIfName, tapIPv4, tapIPv6 string) func(network, address string, c syscall.RawConn) error {
+	matcher := overlayCIDRMatcher(tapIPv4, tapIPv6)
+	return getSocketControlHook(wanIfName, matcher)
+}
+
+func getSocketControlHook(wanIfName string, isOverlay func(string) bool) func(network, address string, c syscall.RawConn) error {
 	return func(network, address string, c syscall.RawConn) error {
-		if !shouldProtect(address) {
+		if !shouldProtectWithOverlay(address, isOverlay) {
 			return nil
 		}
 		var sockErr error
@@ -293,6 +313,29 @@ func GetSocketControlHook(wanIfName string) func(network, address string, c sysc
 // they are routinely used by physical LANs and carrier networks, so only the
 // actual configured prefixes may bypass physical socket protection.
 func isOverlayIPAddress(address string) bool {
+	ptr := overlayCIDRs.Load()
+	if ptr == nil {
+		return false
+	}
+	return isOverlayAddressInCIDRs(address, *ptr)
+}
+
+func overlayCIDRMatcher(tapIPv4, tapIPv6 string) func(string) bool {
+	cidrs := make([]*net.IPNet, 0, 2)
+	for _, raw := range []string{tapIPv4, tapIPv6} {
+		if raw == "" {
+			continue
+		}
+		if _, cidr, err := net.ParseCIDR(raw); err == nil {
+			cidrs = append(cidrs, cidr)
+		}
+	}
+	return func(address string) bool {
+		return isOverlayAddressInCIDRs(address, cidrs)
+	}
+}
+
+func isOverlayAddressInCIDRs(address string, cidrs []*net.IPNet) bool {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		host = address
@@ -301,11 +344,7 @@ func isOverlayIPAddress(address string) bool {
 	if ip == nil {
 		return false
 	}
-	ptr := overlayCIDRs.Load()
-	if ptr == nil {
-		return false
-	}
-	for _, cidr := range *ptr {
+	for _, cidr := range cidrs {
 		if cidr != nil && cidr.Contains(ip) {
 			return true
 		}
