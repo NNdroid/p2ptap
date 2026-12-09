@@ -1937,7 +1937,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// through the protected transport.Net instead of pion's unbound stock one.
 	opts = append(opts, libp2p.Transport(
 		func(key crypto.PrivKey, psk pnet.PSK, gater libp2pconnmgr.ConnectionGater, rcmgr network.ResourceManager, _ webrtc.ListenUDPFn, transportOpts ...webrtc.Option) (tpt.Transport, error) {
-			protectedNet, err := NewProtectNet()
+			protectedNet, err := NewProtectNetForOverlay(cfg.TapIP, cfg.TapIPv6)
 			if err != nil {
 				return nil, err
 			}
