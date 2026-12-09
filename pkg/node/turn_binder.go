@@ -689,6 +689,14 @@ func natTypeName(t int32) string {
 }
 
 func (n *Node) turnBindOnce(ctx context.Context) error {
+	return n.turnBindOnceAttempt(ctx, true)
+}
+
+// turnBindOnceAttempt bounds the immediate recovery path. A permission failure
+// retires the affected allocation; allowImmediateRetry permits one replacement
+// allocation in the same cycle, but a second failure is left for the periodic
+// recovery ticker instead of recursively allocating forever.
+func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool) error {
 	servers := n.config().TurnServers
 	if len(servers) == 0 {
 		// Hot reload may remove TURN configuration after a previous
@@ -830,9 +838,13 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 		// Authorize already-discovered peers immediately after publishing the
 		// relay addresses. The first periodic refresh is otherwise 60s away.
 		if n.refreshTURNPermissions() {
-			// Refresh failures may have retired an existing allocation. Re-run
-			// the missing-allocation sweep now instead of waiting five minutes.
-			return n.turnBindOnce(ctx)
+			// Refresh failures may have retired an existing allocation. Allow
+			// one immediate replacement, then defer further recovery to the
+			// periodic ticker to avoid an unbounded recursive allocation loop.
+			if allowImmediateRetry {
+				return n.turnBindOnceAttempt(ctx, false)
+			}
+			return fmt.Errorf("TURN permissions still failing after one immediate reallocation; retry deferred")
 		}
 
 	} else {
