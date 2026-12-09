@@ -28,17 +28,28 @@ import (
 // implementation so the wrapper is a complete transport.Net.
 type protectNet struct {
 	base transport.Net
+	socketControl func(network, address string, c syscall.RawConn) error
 }
 
 // NewProtectNet returns a transport.Net that binds all created sockets to the
 // physical interface. It wraps pion's default stdnet implementation and only
 // overrides the socket-creation methods.
 func NewProtectNet() (transport.Net, error) {
+	return NewProtectNetForOverlay("", "")
+}
+
+// NewProtectNetForOverlay creates a Pion transport whose dial sockets use the
+// owning Node's immutable TAP CIDR snapshot. This prevents one Node's config
+// from changing another Node's WebRTC/ICE socket-routing decisions.
+func NewProtectNetForOverlay(tapIPv4, tapIPv6 string) (transport.Net, error) {
 	base, err := stdnet.NewNet()
 	if err != nil {
 		return nil, fmt.Errorf("create stdnet: %w", err)
 	}
-	return &protectNet{base: base}, nil
+	return &protectNet{
+		base: base,
+		socketControl: GetSocketControlHookForOverlay("", tapIPv4, tapIPv6),
+	}, nil
 }
 
 func (p *protectNet) ListenPacket(network, address string) (net.PacketConn, error) {
@@ -95,7 +106,7 @@ func (l protectTCPListener) AcceptTCP() (transport.TCPConn, error) {
 }
 
 func (p *protectNet) Dial(network, address string) (net.Conn, error) {
-	d := &net.Dialer{Control: GetSocketControlHook("")}
+	d := &net.Dialer{Control: p.socketControl}
 	return d.Dial(network, address)
 }
 
@@ -193,7 +204,7 @@ func (p *protectNet) CreateDialer(dialer *net.Dialer) transport.Dialer {
 	// Inject the socket-control hook if the caller did not provide one, so
 	// that every dial through this transport is pinned to the physical NIC.
 	if dialer == nil || dialer.Control == nil {
-		hook := GetSocketControlHook("")
+		hook := p.socketControl
 		if dialer == nil {
 			dialer = &net.Dialer{Control: hook}
 		} else {
