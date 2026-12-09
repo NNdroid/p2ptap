@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"syscall"
 	"time"
 
 	"github.com/pion/transport/v3"
@@ -28,6 +29,7 @@ import (
 // implementation so the wrapper is a complete transport.Net.
 type protectNet struct {
 	base transport.Net
+	socketControl func(network, address string, c syscall.RawConn) error
 }
 
 // NewProtectNet returns a transport.Net that binds all created sockets to the
@@ -38,7 +40,21 @@ func NewProtectNet() (transport.Net, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create stdnet: %w", err)
 	}
-	return &protectNet{base: base}, nil
+	return &protectNet{base: base, socketControl: GetSocketControlHook("")}, nil
+}
+
+// NewProtectNetForOverlay creates a Pion transport whose dial sockets use the
+// owning Node's immutable TAP CIDR snapshot. This prevents one Node's config
+// from changing another Node's WebRTC/ICE socket-routing decisions.
+func NewProtectNetForOverlay(tapIPv4, tapIPv6 string) (transport.Net, error) {
+	base, err := stdnet.NewNet()
+	if err != nil {
+		return nil, fmt.Errorf("create stdnet: %w", err)
+	}
+	return &protectNet{
+		base: base,
+		socketControl: GetSocketControlHookForOverlay("", tapIPv4, tapIPv6),
+	}, nil
 }
 
 func (p *protectNet) ListenPacket(network, address string) (net.PacketConn, error) {
@@ -95,7 +111,7 @@ func (l protectTCPListener) AcceptTCP() (transport.TCPConn, error) {
 }
 
 func (p *protectNet) Dial(network, address string) (net.Conn, error) {
-	d := &net.Dialer{Control: GetSocketControlHook("")}
+	d := &net.Dialer{Control: p.socketControl}
 	return d.Dial(network, address)
 }
 
@@ -107,7 +123,7 @@ func (p *protectNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transpo
 	// remains compatible with the module's Go version. LocalAddr is part of
 	// transport.Net's contract and must be honored when Pion selects a source
 	// address/interface for an ICE candidate.
-	d := &net.Dialer{LocalAddr: laddr, Control: GetSocketControlHook("")}
+	d := &net.Dialer{LocalAddr: laddr, Control: p.socketControl}
 	conn, err := d.Dial(network, raddr.String())
 	if err != nil {
 		return nil, err
@@ -124,7 +140,7 @@ func (p *protectNet) DialTCP(network string, laddr, raddr *net.TCPAddr) (transpo
 	if raddr == nil {
 		return nil, fmt.Errorf("webrtc dial requires a remote TCP address")
 	}
-	d := &net.Dialer{LocalAddr: laddr, Control: GetSocketControlHook(""), Timeout: 30 * time.Second}
+	d := &net.Dialer{LocalAddr: laddr, Control: p.socketControl, Timeout: 30 * time.Second}
 	conn, err := d.Dial(network, raddr.String())
 	if err != nil {
 		return nil, err
@@ -193,7 +209,7 @@ func (p *protectNet) CreateDialer(dialer *net.Dialer) transport.Dialer {
 	// Inject the socket-control hook if the caller did not provide one, so
 	// that every dial through this transport is pinned to the physical NIC.
 	if dialer == nil || dialer.Control == nil {
-		hook := GetSocketControlHook("")
+		hook := p.socketControl
 		if dialer == nil {
 			dialer = &net.Dialer{Control: hook}
 		} else {
