@@ -120,8 +120,22 @@ func TestLSAPoolInvalidateDoesNotCloseReplacement(t *testing.T) {
 		pool.Invalidate(target)
 		close(done)
 	}()
-	// Invalidate snapshots the cached stream before waiting on this mutex.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until Invalidate has pinned the existing lock entry. This is a
+	// deterministic barrier proving it captured old before we publish new.
+	deadline := time.Now().Add(time.Second)
+	for {
+		pool.mu.Lock()
+		refs := pool.writeMu[target].refs
+		pool.mu.Unlock()
+		if refs == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			pool.releasePeerLock(target, m)
+			t.Fatal("Invalidate did not pin the existing peer lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	pool.mu.Lock()
 	pool.streams[target] = replacement
 	pool.mu.Unlock()
