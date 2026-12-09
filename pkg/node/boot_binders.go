@@ -4,15 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"strconv"
 	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
-	"github.com/pion/logging"
-	"github.com/pion/turn/v4"
 )
 
 // ── Exported Getters ─────────────────────────────────────────────────────────
@@ -386,79 +383,13 @@ func bootAllocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.M
 	if err != nil {
 		return nil, fmt.Errorf("parse TURN URL: %w", err)
 	}
-
-	conn, resolvedServerAddr, err := newTURNControlConnForServer(ctx, cfg.ServerAddr, listenerProtectControl)
+	allocation, err := allocateTURNRelayWithFallback(ctx, cfg.ServerAddr, cfg, listenerProtectControl)
 	if err != nil {
 		return nil, err
 	}
-
-	turnCfg := turn.ClientConfig{
-		Conn:           conn,
-		LoggerFactory:  logging.NewDefaultLoggerFactory(),
-		STUNServerAddr: resolvedServerAddr,
-		TURNServerAddr: resolvedServerAddr,
-		Username:       cfg.Username,
-		Password:       cfg.Credential,
-	}
-
-	client, err := turn.NewClient(&turnCfg)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("create TURN client: %w", err)
-	}
-
-	if err := client.Listen(); err != nil {
-		client.Close()
-		conn.Close()
-		return nil, fmt.Errorf("TURN listener: %w", err)
-	}
-
-	relay, err := client.Allocate()
-	if err != nil {
-		client.Close()
-		conn.Close()
-		return nil, fmt.Errorf("TURN allocation: %w", err)
-	}
-
-	relayAddr := relay.LocalAddr()
-	relayAddrStr := relayAddr.String()
-
-	var relayIP string
-	var relayPort string
-	var ipPrefix string
-	if udpAddr, ok := relayAddr.(*net.UDPAddr); ok {
-		relayIP = udpAddr.IP.String()
-		relayPort = strconv.Itoa(udpAddr.Port)
-		if udpAddr.IP.To4() == nil {
-			ipPrefix = "/ip6/"
-		} else {
-			ipPrefix = "/ip4/"
-		}
-	} else if tcpAddr, ok := relayAddr.(*net.TCPAddr); ok {
-		relayIP = tcpAddr.IP.String()
-		relayPort = strconv.Itoa(tcpAddr.Port)
-		if tcpAddr.IP.To4() == nil {
-			ipPrefix = "/ip6/"
-		} else {
-			ipPrefix = "/ip4/"
-		}
-	} else {
-		client.Close()
-		conn.Close()
-		return nil, fmt.Errorf("unexpected relay address type: %T", relayAddr)
-	}
-
-	ma, err := multiaddr.NewMultiaddr(fmt.Sprintf("%s%s/udp/%s/quic-v1", ipPrefix, relayIP, relayPort))
-	if err != nil {
-		client.Close()
-		conn.Close()
-		return nil, fmt.Errorf("build relay multiaddr: %w", err)
-	}
-
-	addTURNClient(serverURL, client, conn)
-	addTURNRelayConn(relayAddrStr, relay)
-
-	return []multiaddr.Multiaddr{ma}, nil
+	addTURNClient(serverURL, allocation.client, allocation.controlConn)
+	addTURNRelayConn(allocation.relayAddr, allocation.relay)
+	return []multiaddr.Multiaddr{allocation.multiaddr}, nil
 }
 
 // bootRefreshTURNPermissions creates TURN permissions for all connected peers.
