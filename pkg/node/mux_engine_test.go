@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -916,5 +917,103 @@ func TestMuxEngineHandlerShutdownClosesAdmissionAndWaitsForAcceptedHandlers(t *t
 	}
 	if got := engine.inflightControlHandlers.Load(); got != 0 {
 		t.Fatalf("inflight handlers = %d after shutdown, want 0", got)
+	}
+}
+
+
+// TestMuxEngineSendRecvPrefersResponseAtCancellationBoundary verifies that a
+// response already accepted by the mux is not lost when cancellation becomes
+// ready before SendRecv is scheduled to receive from respCh.
+func TestMuxEngineSendRecvPrefersResponseAtCancellationBoundary(t *testing.T) {
+	const attempts = 24
+	for i := 0; i < attempts; i++ {
+		target := peer.ID("target-peer")
+		nodeCtx, cancel := context.WithCancel(context.Background())
+		pipeA, pipeB := net.Pipe()
+		s := &netStream{conn: pipeA, id: fmt.Sprintf("boundary-%d", i), protoID: mux.ControlProtocolID}
+		eng := newMuxEngine(&Node{ctx: nodeCtx})
+		eng.mu.Lock()
+		eng.streams[target] = s
+		eng.mu.Unlock()
+		go eng.handleStream(s, target)
+
+		reqCh := make(chan uint32, 1)
+		go func() {
+			buf := make([]byte, maxFrameLen+mux.HeaderLen)
+			for {
+				_, dir, reqID, _, err := mux.ReadFrame(pipeB, buf)
+				if err != nil {
+					return
+				}
+				if dir == mux.DirRequest {
+					reqCh <- reqID
+					return
+				}
+			}
+		}()
+
+		type result struct {
+			resp []byte
+			err  error
+		}
+		resultCh := make(chan result, 1)
+		go func() {
+			resp, err := eng.SendRecv(target, mux.TagEcho, []byte("request"), 5*time.Second)
+			resultCh <- result{resp: resp, err: err}
+		}()
+		var reqID uint32
+		select {
+		case reqID = <-reqCh:
+		case <-time.After(time.Second):
+			cancel()
+			pipeA.Close()
+			pipeB.Close()
+			t.Fatalf("attempt %d: request was not written", i)
+		}
+		if _, err := mux.WriteFrame(pipeB, mux.TagEcho, mux.DirResponse, reqID, []byte("accepted")); err != nil {
+			cancel()
+			pipeA.Close()
+			pipeB.Close()
+			t.Fatalf("attempt %d: write response: %v", i, err)
+		}
+
+		// Wait until the response reader has retired the reqID, which means the
+		// frame was accepted. Cancellation then races SendRecv's response select.
+		deadline := time.Now().Add(time.Second)
+		for {
+			eng.sessionsMu.Lock()
+			_, live := eng.sessions[reqID]
+			eng.sessionsMu.Unlock()
+			if !live {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				pipeA.Close()
+				pipeB.Close()
+				t.Fatalf("attempt %d: response was not accepted", i)
+			}
+			time.Sleep(time.Microsecond)
+		}
+		cancel()
+		select {
+		case got := <-resultCh:
+			if got.err != nil {
+				pipeA.Close()
+				pipeB.Close()
+				t.Fatalf("attempt %d: accepted response lost at cancellation boundary: %v", i, got.err)
+			}
+			if string(got.resp) != "accepted" {
+				pipeA.Close()
+				pipeB.Close()
+				t.Fatalf("attempt %d: response = %q, want accepted", i, got.resp)
+			}
+		case <-time.After(time.Second):
+			pipeA.Close()
+			pipeB.Close()
+			t.Fatalf("attempt %d: SendRecv did not return", i)
+		}
+		pipeA.Close()
+		pipeB.Close()
 	}
 }
