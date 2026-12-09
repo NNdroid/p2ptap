@@ -285,9 +285,9 @@ func TestLSAPoolDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 		conn: &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr},
 	}
 	pool := newTestStreamPool()
+	lock := pool.acquirePeerLock(target)
 	pool.mu.Lock()
 	pool.streams[target] = oldStream
-	lock := pool.acquirePeerLock(target)
 	pool.mu.Unlock()
 	result := make(chan bool, 1)
 	go func() { result <- pool.DropConnStreams(target, &lifecycleLogicalConn{netConn: &netConn{}, remote: target, addr: addr}) }()
