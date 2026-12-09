@@ -36,7 +36,7 @@ import (
 type lsaStreamPool struct {
 	node *Node
 
-	// mu guards the two maps below (never held across a blocking NewStream).
+	// mu guards the stream/lock maps and closed state (never held across a blocking NewStream).
 	mu       sync.Mutex
 	streams  map[peer.ID]network.Stream
 	writeMu  map[peer.ID]*lsaPeerLock
