@@ -211,6 +211,10 @@ func querySTUNOnSocket(ctx context.Context, conn *net.UDPConn, server *net.UDPAd
 // one UDP socket. It deliberately does not infer NAT behavior from the
 // independent temporary sockets used by the address-discovery fan-out.
 func detectNATMappingBehavior(ctx context.Context, candidates []*net.UDPAddr) (int32, bool, error) {
+	return detectNATMappingBehaviorWithDialer(ctx, candidates, controlPlaneDialer())
+}
+
+func detectNATMappingBehaviorWithDialer(ctx context.Context, candidates []*net.UDPAddr, dialer *net.Dialer) (int32, bool, error) {
 	groups := make(map[string][]*net.UDPAddr)
 	seenServers := make(map[string]bool)
 	for _, addr := range candidates {
@@ -248,7 +252,7 @@ func detectNATMappingBehavior(ctx context.Context, candidates []*net.UDPAddr) (i
 	// Ask the kernel which local address routes to the first STUN server, then
 	// bind one unconnected socket to that address. All subsequent destinations
 	// use this exact local IP:port tuple.
-	routeConn, err := controlPlaneDialer().DialContext(ctx, "udp", servers[0].String())
+	routeConn, err := dialer.DialContext(ctx, "udp", servers[0].String())
 	if err != nil {
 		return natUnknown, false, fmt.Errorf("select local route for STUN mapping probe: %w", err)
 	}
@@ -258,7 +262,7 @@ func detectNATMappingBehavior(ctx context.Context, candidates []*net.UDPAddr) (i
 		return natUnknown, false, fmt.Errorf("STUN route probe returned an invalid local UDP address")
 	}
 	listenLocal := (&net.UDPAddr{IP: localRoute.IP, Zone: localRoute.Zone}).String()
-	lc := net.ListenConfig{Control: controlPlaneSocketControl}
+	lc := net.ListenConfig{Control: dialer.Control}
 	pc, err := lc.ListenPacket(ctx, network, listenLocal)
 	if err != nil {
 		return natUnknown, false, fmt.Errorf("open shared STUN mapping socket on %s: %w", listenLocal, err)
@@ -555,6 +559,10 @@ func equalAddrs(a, b []multiaddr.Multiaddr) bool {
 func (n *Node) stunBindOnce(ctx context.Context) error {
 	cfg := n.config()
 	servers := cfg.StunServers
+	// Capture one immutable per-Node socket policy for the entire bind cycle.
+	// A concurrent config reload or another Node's construction must not mix
+	// physical-interface decisions across DNS, STUN, and NAT-mapping probes.
+	controlDialer := nodeControlPlaneDialer(n)
 	if len(servers) == 0 {
 		return nil
 	}
@@ -613,7 +621,7 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 				return
 			}
 
-			serverAddrs, isTCP, err := normalizeSTUNServer(cycleCtx, server)
+			serverAddrs, isTCP, err := normalizeSTUNServerWithDialer(cycleCtx, server, controlDialer)
 			if err != nil {
 				mu.Lock()
 				if isTCP {
@@ -640,7 +648,7 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 					natMu.Unlock()
 				}
 
-				addr, err := stunQueryWithNAT(cycleCtx, server, serverAddr, isTCP, nil)
+				addr, err := stunQueryWithNATAndDialer(cycleCtx, server, serverAddr, isTCP, nil, controlDialer)
 				if err != nil {
 					mu.Lock()
 					if isTCP {
@@ -710,7 +718,7 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 	natMu.Lock()
 	probeServers := append([]*net.UDPAddr(nil), natProbeServers...)
 	natMu.Unlock()
-	natVerdict, portPreserving, natErr := detectNATMappingBehavior(cycleCtx, probeServers)
+	natVerdict, portPreserving, natErr := detectNATMappingBehaviorWithDialer(cycleCtx, probeServers, controlDialer)
 	if natErr != nil {
 		if cycleCtx.Err() == nil {
 			n.setSTUNNATObservation(natUnknown, false)
@@ -824,6 +832,12 @@ func mergeAndStoreSTUNHelper(label string, newAddrs, prevAddrs []multiaddr.Multi
 // normalizeSTUNServer parses a STUN server string and returns resolved addresses
 // for all IP versions (IPv4 + IPv6). Returns (addrs, isTCP, error).
 func normalizeSTUNServer(ctx context.Context, s string) ([]net.Addr, bool, error) {
+	return normalizeSTUNServerWithDialer(ctx, s, controlPlaneDialer())
+}
+
+// normalizeSTUNServerWithDialer resolves a server using the owning Node's
+// protected control-plane dialer, including DNS resolver traffic.
+func normalizeSTUNServerWithDialer(ctx context.Context, s string, dialer *net.Dialer) ([]net.Addr, bool, error) {
 	original := s
 	s = strings.TrimSpace(s)
 
@@ -853,7 +867,7 @@ func normalizeSTUNServer(ctx context.Context, s string) ([]net.Addr, bool, error
 		if portNum == 0 {
 			portNum = 3478
 		}
-		ips, err := resolveSTUNHost(ctx, host)
+		ips, err := resolveSTUNHostWithDialer(ctx, host, dialer)
 		if err != nil {
 			return nil, isTCP, fmt.Errorf("cannot resolve STUN host %q: %w", host, err)
 		}
@@ -871,7 +885,7 @@ func normalizeSTUNServer(ctx context.Context, s string) ([]net.Addr, bool, error
 
 	// No port specified, use default
 	port := 3478
-	ips, err := resolveSTUNHost(ctx, s)
+	ips, err := resolveSTUNHostWithDialer(ctx, s, dialer)
 	if err != nil {
 		return nil, isTCP, fmt.Errorf("cannot resolve STUN host %q: %w", s, err)
 	}
@@ -894,10 +908,14 @@ func stunQuery(ctx context.Context, server string, serverAddr net.Addr, isTCP bo
 }
 
 func stunQueryWithNAT(ctx context.Context, server string, serverAddr net.Addr, isTCP bool, setNAT func(int32)) (net.UDPAddr, error) {
+	return stunQueryWithNATAndDialer(ctx, server, serverAddr, isTCP, setNAT, controlPlaneDialer())
+}
+
+func stunQueryWithNATAndDialer(ctx context.Context, server string, serverAddr net.Addr, isTCP bool, setNAT func(int32), dialer *net.Dialer) (net.UDPAddr, error) {
 	if isTCP {
-		return stunQueryTCP(ctx, server, serverAddr)
+		return stunQueryTCPWithDialer(ctx, server, serverAddr, dialer)
 	}
-	return stunQueryUDPWithNAT(ctx, server, serverAddr, setNAT)
+	return stunQueryUDPWithNATAndDialer(ctx, server, serverAddr, setNAT, dialer)
 }
 
 // stunQueryUDP performs a UDP STUN query using the standalone boot binder's
@@ -907,12 +925,16 @@ func stunQueryUDP(ctx context.Context, server string, serverAddr net.Addr) (net.
 }
 
 func stunQueryUDPWithNAT(ctx context.Context, server string, serverAddr net.Addr, setNAT func(int32)) (net.UDPAddr, error) {
+	return stunQueryUDPWithNATAndDialer(ctx, server, serverAddr, setNAT, controlPlaneDialer())
+}
+
+func stunQueryUDPWithNATAndDialer(ctx context.Context, server string, serverAddr net.Addr, setNAT func(int32), dialer *net.Dialer) (net.UDPAddr, error) {
 	startTime := time.Now()
 
 	sa := serverAddr.(*net.UDPAddr)
 	log.Debug("UDP STUN query: connecting to %s:%d", sa.IP.String(), sa.Port)
 
-	conn, err := controlPlaneDialer().DialContext(ctx, "udp", sa.String())
+	conn, err := dialer.DialContext(ctx, "udp", sa.String())
 	if err != nil {
 		return net.UDPAddr{}, fmt.Errorf("dial %s: %w", sa.String(), err)
 	}
@@ -940,12 +962,16 @@ func stunQueryUDPWithNAT(ctx context.Context, server string, serverAddr net.Addr
 
 // stunQueryTCP performs a TCP STUN query (RFC 7675).
 func stunQueryTCP(ctx context.Context, server string, serverAddr net.Addr) (net.UDPAddr, error) {
+	return stunQueryTCPWithDialer(ctx, server, serverAddr, controlPlaneDialer())
+}
+
+func stunQueryTCPWithDialer(ctx context.Context, server string, serverAddr net.Addr, dialer *net.Dialer) (net.UDPAddr, error) {
 	startTime := time.Now()
 
 	sa := serverAddr.(*net.TCPAddr)
 	log.Debug("TCP STUN query: connecting to %s:%d", sa.IP.String(), sa.Port)
 
-	conn, err := controlPlaneDialer().DialContext(ctx, "tcp", sa.String())
+	conn, err := dialer.DialContext(ctx, "tcp", sa.String())
 	if err != nil {
 		return net.UDPAddr{}, fmt.Errorf("dial TCP %s: %w", sa.String(), err)
 	}
@@ -1170,10 +1196,15 @@ func readFull(conn *net.TCPConn, buf []byte) error {
 // the host is not already an IP literal.
 // resolveIPs returns all resolved IP addresses for a host (IPv4 + IPv6).
 func resolveIPs(ctx context.Context, host string) ([]net.IP, error) {
+	return resolveIPsWithDialer(ctx, host, controlPlaneDialer())
+}
+
+func resolveIPsWithDialer(ctx context.Context, host string, dialer *net.Dialer) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
 	}
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) { return dialer.DialContext(ctx, network, address) }}
+	addrs, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil || len(addrs) == 0 {
 		return nil, fmt.Errorf("no IP addresses for %q: %v", host, err)
 	}
@@ -1186,6 +1217,17 @@ func resolveIPs(ctx context.Context, host string) ([]net.IP, error) {
 		}
 	}
 	return ips, nil
+}
+
+// nodeControlPlaneDialer pins STUN control-plane sockets to this Node's
+// configured physical-network policy. Its overlay matcher is immutable and
+// cannot be overwritten when another Node is constructed.
+func nodeControlPlaneDialer(n *Node) *net.Dialer {
+	cfg := n.config()
+	return &net.Dialer{
+		Control: GetSocketControlHookForOverlay("", cfg.TapIP, cfg.TapIPv6),
+		Timeout: stunControlTimeout,
+	}
 }
 
 // controlPlaneSocketControl is the socket-control hook for STUN and TURN
@@ -1214,7 +1256,11 @@ func controlPlaneDialer() *net.Dialer {
 // one slow or unresolvable name cannot consume the cycle context of the whole
 // batch.
 func resolveSTUNHost(ctx context.Context, host string) ([]net.IP, error) {
+	return resolveSTUNHostWithDialer(ctx, host, controlPlaneDialer())
+}
+
+func resolveSTUNHostWithDialer(ctx context.Context, host string, dialer *net.Dialer) ([]net.IP, error) {
 	lookupCtx, cancel := context.WithTimeout(ctx, stunControlTimeout)
 	defer cancel()
-	return resolveIPs(lookupCtx, host)
+	return resolveIPsWithDialer(lookupCtx, host, dialer)
 }
