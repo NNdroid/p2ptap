@@ -184,7 +184,7 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 	buf := make([]byte, muxControlReadBufferLen)
 
 	for {
-		tag, dir, reqID, payload, err := mux.ReadFrame(s, buf)
+		tag, dir, reqID, payload, err := mux.ReadFrameGrow(s, buf)
 		if err != nil {
 			return
 		}
