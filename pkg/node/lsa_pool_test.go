@@ -106,3 +106,47 @@ func TestInvalidateBoundedAgainstStuckOwner(t *testing.T) {
 		t.Fatal("Invalidate never returned against a stuck owner — Stop() would hang forever")
 	}
 }
+
+
+func TestLSAPoolInvalidateDoesNotCloseReplacement(t *testing.T) {
+	pool := newTestStreamPool()
+	target := peer.ID("invalidate-replacement-peer")
+	old := &parkedStream{closeCh: make(chan struct{})}
+	replacement := &parkedStream{closeCh: make(chan struct{})}
+	m := &sync.Mutex{}
+	pool.mu.Lock()
+	pool.streams[target] = old
+	pool.writeMu[target] = m
+	pool.mu.Unlock()
+
+	m.Lock()
+	done := make(chan struct{})
+	go func() {
+		pool.Invalidate(target)
+		close(done)
+	}()
+	// Invalidate snapshots the cached stream before waiting on this mutex.
+	time.Sleep(50 * time.Millisecond)
+	pool.mu.Lock()
+	pool.streams[target] = replacement
+	pool.mu.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(peerInvalidateWaitTimeout + time.Second):
+		t.Fatal("Invalidate did not finish after its bounded lock wait")
+	}
+	m.Unlock()
+
+	pool.mu.Lock()
+	got := pool.streams[target]
+	pool.mu.Unlock()
+	if got != replacement {
+		t.Fatal("Invalidate removed the replacement stream")
+	}
+	select {
+	case <-replacement.closeCh:
+		t.Fatal("Invalidate closed the replacement stream")
+	default:
+	}
+}
