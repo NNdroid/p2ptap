@@ -945,11 +945,6 @@ func hasTURNCredentials(serverURL string) bool {
 // from the wrong NAT and the allocation returned a port nobody could reach.
 // listenerProtectControl is the same hook the transport listeners use, so the
 // socket's protection policy stays consistent with the rest of the node.
-func newTURNControlConn(ctx context.Context) (net.PacketConn, error) {
-	conn, _, err := newTURNControlConnForServer(ctx, "127.0.0.1:3478", listenerProtectControl)
-	return conn, err
-}
-
 // resolveTURNServerAddr resolves a TURN endpoint before creating its control
 // socket. Resolving up front is important because Pion receives a pre-created
 // PacketConn and otherwise cannot choose the correct local address family.
