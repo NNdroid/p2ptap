@@ -69,6 +69,12 @@ func TestEnsureStreamsOnAllConnsOpensPerConnectionAndIsIdempotent(t *testing.T) 
 	if got := len(sdb.GetOrCreatePeerStreams(a.ID()).GetAllStreams()); got != 1 {
 		t.Fatalf("expected one registered stream, got %d", got)
 	}
+	// Stream handlers run asynchronously after the local open completes.
+	// Wait for the remote handler instead of asserting on a scheduling race.
+	acceptDeadline := time.Now().Add(5 * time.Second)
+	for inbound.Load() == 0 && time.Now().Before(acceptDeadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if got := inbound.Load(); got != 1 {
 		t.Fatalf("remote should have accepted exactly one stream, got %d", got)
 	}
