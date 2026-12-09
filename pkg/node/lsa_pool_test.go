@@ -30,6 +30,8 @@ func (s *parkedStream) Close() error {
 	return nil
 }
 
+func (s *parkedStream) Reset() error { return s.Close() }
+
 func newTestStreamPool() *lsaStreamPool {
 	return &lsaStreamPool{
 		streams:  make(map[peer.ID]network.Stream),
@@ -218,4 +220,38 @@ func TestLSAPeerLockRetainedForWaiters(t *testing.T) {
 	if exists {
 		t.Fatal("peer lock should be removed after the final waiter releases it")
 	}
+}
+
+
+func TestLSAPoolRejectsStreamsAfterInvalidateAll(t *testing.T) {
+	pool := newTestStreamPool()
+	target := peer.ID("shutdown-admission-peer")
+	first := &parkedStream{closeCh: make(chan struct{})}
+	if !pool.cacheLocked(target, first) {
+		t.Fatal("pool rejected stream before shutdown")
+	}
+
+	pool.InvalidateAll()
+	select {
+	case <-first.closeCh:
+	default:
+		t.Fatal("InvalidateAll did not close the cached stream")
+	}
+
+	late := &parkedStream{closeCh: make(chan struct{})}
+	if pool.cacheLocked(target, late) {
+		t.Fatal("pool admitted a stream after InvalidateAll")
+	}
+	select {
+	case <-late.closeCh:
+	default:
+		t.Fatal("late stream was not reset after losing the shutdown race")
+	}
+
+	lock := pool.acquirePeerLock(target)
+	if got := pool.getOrOpenLocked(target); got != nil {
+		pool.releasePeerLock(target, lock)
+		t.Fatal("pool returned a cached/opened stream after shutdown")
+	}
+	pool.releasePeerLock(target, lock)
 }
