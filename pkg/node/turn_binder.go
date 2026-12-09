@@ -984,14 +984,22 @@ func resolveTURNServerAddrs(ctx context.Context, serverAddr string, control func
 	if err != nil {
 		return nil, fmt.Errorf("resolve TURN server %q: %w", host, err)
 	}
+	addrs := turnUDPAddrsFromIPAddrs(ips, port)
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("resolve TURN server %q: no IP addresses", host)
+	}
+	return addrs, nil
+}
+
+// turnUDPAddrsFromIPAddrs preserves resolver order while normalizing and
+// deduplicating IPv4, IPv6, and IPv4-mapped IPv6 answers.
+func turnUDPAddrsFromIPAddrs(ips []net.IPAddr, port int) []*net.UDPAddr {
 	addrs := make([]*net.UDPAddr, 0, len(ips))
 	seen := make(map[string]struct{}, len(ips))
 	for _, resolved := range ips {
 		if resolved.IP == nil {
 			continue
 		}
-		// Normalize IPv4-mapped IPv6 answers so they use udp4, and avoid
-		// attempting the same endpoint more than once.
 		ip := resolved.IP
 		if v4 := ip.To4(); v4 != nil {
 			ip = v4
@@ -1006,10 +1014,7 @@ func resolveTURNServerAddrs(ctx context.Context, serverAddr string, control func
 		seen[key] = struct{}{}
 		addrs = append(addrs, addr)
 	}
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("resolve TURN server %q: no IP addresses", host)
-	}
-	return addrs, nil
+	return addrs
 }
 
 // resolveTURNServerAddr preserves the original single-address helper for
