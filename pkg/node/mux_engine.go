@@ -623,12 +623,14 @@ func (e *muxEngine) DropConnStreams(target peer.ID, deadConn network.Conn) bool 
 		return false
 	}
 	if !tryLockTimeout(&m.mu, peerInvalidateWaitTimeout) {
-		e.closeLocked(target)
+		// The stream may have been replaced while we waited for the peer lock.
+		// Only drop the exact stream whose connection was reported closed.
+		e.closeStreamIfCurrent(target, s)
 		e.releasePeerLockRef(target, m)
 		return true
 	}
-	e.closeLocked(target)
-	e.releasePeerLock(target, m)
+	defer e.releasePeerLock(target, m)
+	e.closeStreamIfCurrent(target, s)
 	return true
 }
 

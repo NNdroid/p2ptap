@@ -196,6 +196,22 @@ func (p *lsaStreamPool) closeLocked(target peer.ID) {
 	}
 }
 
+// closeStreamIfCurrent removes a cached stream only if it is still the stream
+// observed by the caller. A connection-disconnect callback may wait for the
+// peer lock while another operation replaces the stream; closing by peer ID
+// alone would then tear down the healthy replacement.
+func (p *lsaStreamPool) closeStreamIfCurrent(target peer.ID, expected network.Stream) {
+	p.mu.Lock()
+	current := p.streams[target]
+	if current == expected {
+		delete(p.streams, target)
+	}
+	p.mu.Unlock()
+	if current == expected {
+		_ = expected.Close()
+	}
+}
+
 // Invalidate drops any cached stream for a peer (e.g. on disconnect) so the next
 // use re-opens cleanly. Serialized with the peer's own lock.
 func (p *lsaStreamPool) Invalidate(target peer.ID) {
@@ -260,11 +276,11 @@ func (p *lsaStreamPool) DropConnStreams(target peer.ID, deadConn network.Conn) b
 		return false
 	}
 	if !ok || !tryLockTimeout(m, peerInvalidateWaitTimeout) {
-		p.closeLocked(target)
+		p.closeStreamIfCurrent(target, s)
 		return true
 	}
 	defer m.Unlock()
-	p.closeLocked(target)
+	p.closeStreamIfCurrent(target, s)
 	return true
 }
 
