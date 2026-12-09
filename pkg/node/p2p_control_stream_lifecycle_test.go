@@ -40,7 +40,7 @@ func TestMuxEngineDropConnStreamsNilRemoteMultiaddr(t *testing.T) {
 	engine := newMuxEngine(&Node{ctx: context.Background()})
 	engine.mu.Lock()
 	engine.streams[target] = st
-	engine.writeMu[target] = &sync.Mutex{}
+	engine.writeMu[target] = &peerWriteLock{}
 	engine.mu.Unlock()
 
 	if engine.DropConnStreams(target, &netConn{}) {
