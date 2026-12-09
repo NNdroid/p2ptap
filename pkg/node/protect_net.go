@@ -36,7 +36,11 @@ type protectNet struct {
 // physical interface. It wraps pion's default stdnet implementation and only
 // overrides the socket-creation methods.
 func NewProtectNet() (transport.Net, error) {
-	return NewProtectNetForOverlay("", "")
+	base, err := stdnet.NewNet()
+	if err != nil {
+		return nil, fmt.Errorf("create stdnet: %w", err)
+	}
+	return &protectNet{base: base, socketControl: GetSocketControlHook("")}, nil
 }
 
 // NewProtectNetForOverlay creates a Pion transport whose dial sockets use the
