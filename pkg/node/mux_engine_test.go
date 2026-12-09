@@ -834,3 +834,40 @@ func TestMuxEngineForgedResponsesDoNotCancelLiveSession(t *testing.T) {
 		t.Fatalf("sessions has %d entries after successful response, want 0", remaining)
 	}
 }
+
+
+// TestMuxEngineControlHandlerFanoutIsBounded verifies that one busy control
+// stream cannot create an unbounded number of protocol-handler goroutines.
+func TestMuxEngineControlHandlerFanoutIsBounded(t *testing.T) {
+	engine := newMuxEngine(&Node{})
+	// Model a node with all but one handler slot occupied. This keeps the test
+	// deterministic without starting 1024 worker goroutines.
+	engine.inflightControlHandlers.Store(muxInflightControlHandlersMax - 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	if !engine.launchControlHandler(peer.ID("peer"), mux.TagEcho, func() {
+		close(started)
+		<-release
+	}) {
+		t.Fatal("handler should be admitted when one slot remains")
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("admitted handler did not start")
+	}
+	if engine.launchControlHandler(peer.ID("peer"), mux.TagEcho, func() {}) {
+		t.Fatal("handler beyond the global cap was admitted")
+	}
+	if got := engine.inflightControlHandlers.Load(); got != muxInflightControlHandlersMax {
+		t.Fatalf("inflight handlers = %d, want cap %d", got, muxInflightControlHandlersMax)
+	}
+	close(release)
+	deadline := time.Now().Add(time.Second)
+	for engine.inflightControlHandlers.Load() != muxInflightControlHandlersMax-1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := engine.inflightControlHandlers.Load(); got != muxInflightControlHandlersMax-1 {
+		t.Fatalf("handler slot was not released; inflight = %d", got)
+	}
+}

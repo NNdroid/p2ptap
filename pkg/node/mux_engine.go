@@ -46,6 +46,12 @@ type muxEngine struct {
 	// rate is an unbounded CPU budget handed to any connected peer.
 	inflightDataFrames atomic.Int64
 
+	// inflightControlHandlers bounds request-handler goroutines spawned by
+	// inbound control frames. A single long-lived control stream can carry an
+	// arbitrary number of requests, so the stream cap alone is not a bound on
+	// goroutine growth.
+	inflightControlHandlers atomic.Int64
+
 	// Data frames are processed synchronously by each stream reader to
 	// preserve wire order. Independent streams run concurrently.
 }
@@ -59,6 +65,11 @@ const muxInflightStreamsMax = 1024
 // across independent streams. Frames within each stream are processed in
 // order; this limit bounds aggregate work across peers.
 const muxInflightDataFramesMax = 1024
+
+// muxInflightControlHandlersMax caps concurrent control protocol handlers
+// across all peers. Excess requests are dropped; request/response callers
+// observe their normal timeout and can retry without unbounded goroutine growth.
+const muxInflightControlHandlersMax = 1024
 
 func newMuxEngine(n *Node) *muxEngine {
 	return &muxEngine{
@@ -215,35 +226,51 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 // dispatch calls the protocol handler for a mux tag. Each handler runs in
 // its own goroutine with a recover() guard so a panic in one handler does
 // not kill the process.
-func (e *muxEngine) dispatch(from peer.ID, tag uint8, sess *muxSession) {
-	ms := &muxStream{sess: sess}
-	wrapped := &logicalPeerStream{Stream: ms, logical: from}
-
-	dispatchHandler := func(h func(network.Stream)) {
+func (e *muxEngine) launchControlHandler(from peer.ID, tag uint8, handler func()) bool {
+	if e.inflightControlHandlers.Add(1) > muxInflightControlHandlersMax {
+		e.inflightControlHandlers.Add(-1)
+		log.Warn("mux: control handler cap (%d) reached; dropping tag=%d from %s",
+			muxInflightControlHandlersMax, tag, from.ShortString())
+		return false
+	}
+	go func() {
+		defer e.inflightControlHandlers.Add(-1)
 		defer func() {
 			if r := recover(); r != nil {
 				log.Error("mux dispatch panic (tag=%d, from=%s): %v", tag, from.ShortString(), r)
 			}
 		}()
-		h(wrapped)
-	}
+		handler()
+	}()
+	return true
+}
 
+// dispatch calls the protocol handler for a mux tag. Handler goroutines are
+// globally bounded because a peer can send unlimited requests over one stream;
+// the inbound stream cap alone does not constrain per-stream request fan-out.
+func (e *muxEngine) dispatch(from peer.ID, tag uint8, sess *muxSession) {
+	ms := &muxStream{sess: sess}
+	wrapped := &logicalPeerStream{Stream: ms, logical: from}
+
+	var handler func(network.Stream)
 	switch tag {
 	case mux.TagSeqSync:
-		go dispatchHandler(e.node.handleSeqSync)
+		handler = e.node.handleSeqSync
 	case mux.TagLSA:
-		go dispatchHandler(e.node.handleLSAStream)
+		handler = e.node.handleLSAStream
 	case mux.TagMeta:
-		go dispatchHandler(e.node.handleMetaStream)
+		handler = e.node.handleMetaStream
 	case mux.TagEcho:
-		go dispatchHandler(e.node.handleEcho)
+		handler = e.node.handleEcho
 	case mux.TagTapProbeAck:
-		go dispatchHandler(e.node.handleTapProbeAck)
+		handler = e.node.handleTapProbeAck
 	case mux.TagRelayCtrl:
-		go dispatchHandler(e.node.handleRelayCtrl)
+		handler = e.node.handleRelayCtrl
 	default:
 		log.Warn("mux: no handler for tag %d (from %s)", tag, from.ShortString())
+		return
 	}
+	e.launchControlHandler(from, tag, func() { handler(wrapped) })
 }
 
 // Send sends a fire-and-forget mux frame (no response expected).
