@@ -421,7 +421,6 @@ func TestMuxEngineInvalidate(t *testing.T) {
 	eng := newMuxEngine(&Node{ctx: ctx})
 	eng.mu.Lock()
 	eng.streams[target] = s
-	eng.writeMu[target] = &peerWriteLock{}
 	eng.mu.Unlock()
 
 	eng.Invalidate(target)
@@ -447,7 +446,6 @@ func TestMuxEngineInvalidateAll(t *testing.T) {
 		s := &netStream{conn: pipeA, id: "s", protoID: mux.ControlProtocolID}
 		eng.mu.Lock()
 		eng.streams[t] = s
-		eng.writeMu[t] = &peerWriteLock{}
 		eng.mu.Unlock()
 	}
 
