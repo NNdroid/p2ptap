@@ -141,6 +141,19 @@ func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 		if r := recover(); r != nil {
 			log.Error("mux handleStream panic (from %s): %v", from.ShortString(), r)
 		}
+		// A stream reader is the only producer for its sessions. When the
+		// stream ends, retire every request waiting on it and close its
+		// response channel so callers fail immediately instead of waiting for
+		// their individual request deadlines.
+		e.sessionsMu.Lock()
+		for reqID, sess := range e.sessions {
+			if sess.stream == s {
+				delete(e.sessions, reqID)
+				close(sess.respCh)
+			}
+		}
+		e.sessionsMu.Unlock()
+
 		e.mu.Lock()
 		if cur := e.streams[from]; cur == s {
 			delete(e.streams, from)
@@ -389,7 +402,10 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 	m.Unlock()
 
 	select {
-	case resp := <-sess.respCh:
+	case resp, ok := <-sess.respCh:
+		if !ok {
+			return nil, fmt.Errorf("mux: stream closed while waiting for response (tag=%d, target=%s)", tag, target.ShortString())
+		}
 		removeSession()
 		return resp, nil
 	case <-ctx.Done():
@@ -403,9 +419,10 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		delete(e.sessions, reqID)
 		var lateResp []byte
 		gotLateResp := false
+		streamClosed := false
 		select {
-		case lateResp = <-sess.respCh:
-			gotLateResp = true
+		case lateResp, streamClosed = <-sess.respCh:
+			gotLateResp = !streamClosed
 		default:
 		}
 		pending := false
@@ -419,6 +436,10 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		if gotLateResp {
 			m.Unlock()
 			return lateResp, nil
+		}
+		if streamClosed {
+			m.Unlock()
+			return nil, fmt.Errorf("mux: stream closed while waiting for response (tag=%d, target=%s)", tag, target.ShortString())
 		}
 		// A timeout is a useful dead-stream signal only when no other request
 		// is still using this stream. The per-peer lock prevents a new request
