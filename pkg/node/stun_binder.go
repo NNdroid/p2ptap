@@ -559,6 +559,10 @@ func equalAddrs(a, b []multiaddr.Multiaddr) bool {
 func (n *Node) stunBindOnce(ctx context.Context) error {
 	cfg := n.config()
 	servers := cfg.StunServers
+	// Capture one immutable per-Node socket policy for the entire bind cycle.
+	// A concurrent config reload or another Node's construction must not mix
+	// physical-interface decisions across DNS, STUN, and NAT-mapping probes.
+	controlDialer := nodeControlPlaneDialer(n)
 	if len(servers) == 0 {
 		return nil
 	}
@@ -617,7 +621,7 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 				return
 			}
 
-			serverAddrs, isTCP, err := normalizeSTUNServerWithDialer(cycleCtx, server, nodeControlPlaneDialer(n))
+			serverAddrs, isTCP, err := normalizeSTUNServerWithDialer(cycleCtx, server, controlDialer)
 			if err != nil {
 				mu.Lock()
 				if isTCP {
@@ -644,7 +648,7 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 					natMu.Unlock()
 				}
 
-				addr, err := stunQueryWithNATAndDialer(cycleCtx, server, serverAddr, isTCP, nil, nodeControlPlaneDialer(n))
+				addr, err := stunQueryWithNATAndDialer(cycleCtx, server, serverAddr, isTCP, nil, controlDialer)
 				if err != nil {
 					mu.Lock()
 					if isTCP {
@@ -714,7 +718,7 @@ func (n *Node) stunBindOnce(ctx context.Context) error {
 	natMu.Lock()
 	probeServers := append([]*net.UDPAddr(nil), natProbeServers...)
 	natMu.Unlock()
-	natVerdict, portPreserving, natErr := detectNATMappingBehaviorWithDialer(cycleCtx, probeServers, nodeControlPlaneDialer(n))
+	natVerdict, portPreserving, natErr := detectNATMappingBehaviorWithDialer(cycleCtx, probeServers, controlDialer)
 	if natErr != nil {
 		if cycleCtx.Err() == nil {
 			n.setSTUNNATObservation(natUnknown, false)
