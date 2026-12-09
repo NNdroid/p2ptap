@@ -89,6 +89,8 @@ func newMuxEngine(n *Node) *muxEngine {
 // peerWriteLock serializes operations for one peer. refs includes callers
 // that hold or wait for mu; idle entries are removed to bound memory under
 // repeated peer churn.
+const muxCleanupLockTimeout = 100 * time.Millisecond
+
 type peerWriteLock struct {
 	mu   sync.Mutex
 	refs int
@@ -483,8 +485,13 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		// is removed from the map and placed on respCh while holding sessionsMu;
 		// taking this lock before removing the session therefore tells us
 		// whether the response won the race. Preserve it even if select chose
-		// ctx.Done while both cases became ready together.
-		m = e.acquirePeerLock(target)
+		// ctx.Done while both cases became ready together. Cleanup lock
+		// acquisition is separately bounded: the request deadline has already
+		// expired, so reusing ctx here would fail immediately, while an
+		// unconditional Lock could make timeout handling block forever.
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), muxCleanupLockTimeout)
+		m, cleanupLockErr := e.acquirePeerLockContext(cleanupCtx, target)
+		cleanupCancel()
 		e.sessionsMu.Lock()
 		delete(e.sessions, reqID)
 		var lateResp []byte
@@ -498,28 +505,36 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		default:
 		}
 		pending := false
-		for _, other := range e.sessions {
-			if other.stream == s {
-				pending = true
-				break
+		if cleanupLockErr == nil {
+			for _, other := range e.sessions {
+				if other.stream == s {
+					pending = true
+					break
+				}
 			}
 		}
 		e.sessionsMu.Unlock()
 		if gotLateResp {
-			e.releasePeerLock(target, m)
+			if cleanupLockErr == nil {
+				e.releasePeerLock(target, m)
+			}
 			return lateResp, nil
 		}
 		if streamClosed {
-			e.releasePeerLock(target, m)
+			if cleanupLockErr == nil {
+				e.releasePeerLock(target, m)
+			}
 			return nil, fmt.Errorf("mux: stream closed while waiting for response (tag=%d, target=%s)", tag, target.ShortString())
 		}
-		// A timeout is a useful dead-stream signal only when no other request
-		// is still using this stream. The per-peer lock prevents a new request
-		// from racing between the pending check and stream removal.
-		if !pending {
-			e.closeStreamIfCurrent(target, s)
+		// Only invalidate the cached stream when we acquired the peer lock;
+		// otherwise a concurrent request may be using it. Session removal is
+		// still completed under sessionsMu even when lock cleanup times out.
+		if cleanupLockErr == nil {
+			if !pending {
+				e.closeStreamIfCurrent(target, s)
+			}
+			e.releasePeerLock(target, m)
 		}
-		e.releasePeerLock(target, m)
 
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("mux: request timeout (tag=%d, target=%s): %w", tag, target.ShortString(), ctx.Err())
