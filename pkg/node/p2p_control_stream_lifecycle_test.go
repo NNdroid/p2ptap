@@ -315,7 +315,16 @@ func TestLSAPoolDropConnStreamsDoesNotCloseReplacement(t *testing.T) {
 	got := pool.streams[target]
 	pool.mu.Unlock()
 	if got != newStream { t.Fatal("LSA DropConnStreams removed the replacement stream") }
-	if _, err := newA.Write([]byte("x")); err != nil { t.Fatalf("replacement stream was closed: %v", err) }
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := newA.Write([]byte("x"))
+		writeDone <- err
+	}()
 	buf := make([]byte, 1)
-	if _, err := newB.Read(buf); err != nil { t.Fatalf("replacement stream is unusable: %v", err) }
+	if _, err := newB.Read(buf); err != nil {
+		t.Fatalf("replacement stream is unusable: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("replacement stream was closed: %v", err)
+	}
 }
