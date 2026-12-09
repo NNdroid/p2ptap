@@ -962,8 +962,9 @@ func resolveTURNServerAddr(ctx context.Context, serverAddr string, control func(
 	if err != nil || port < 1 || port > 65535 {
 		return nil, fmt.Errorf("invalid TURN server port %q", portText)
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return &net.UDPAddr{IP: ip, Port: port}, nil
+	ipHost, zone, _ := strings.Cut(host, "%")
+	if ip := net.ParseIP(ipHost); ip != nil {
+		return &net.UDPAddr{IP: ip, Port: port, Zone: zone}, nil
 	}
 
 	resolver := &net.Resolver{PreferGo: true}
