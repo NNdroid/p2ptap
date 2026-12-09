@@ -3,7 +3,10 @@ package node
 import (
 	"context"
 	"net"
+	"syscall"
 	"testing"
+
+	"p2ptap/pkg/config"
 
 	"github.com/multiformats/go-multiaddr"
 )
@@ -173,3 +176,51 @@ func TestDetectNATMappingBehaviorRequiresDistinctServerIPs(t *testing.T) {
 	}
 }
 
+
+
+type stunPolicyRawConn struct {
+	called bool
+}
+func (c *stunPolicyRawConn) Control(func(uintptr)) error { c.called = true; return nil }
+func (*stunPolicyRawConn) Read(func(uintptr) bool) error { return nil }
+func (*stunPolicyRawConn) Write(func(uintptr) bool) error { return nil }
+
+func TestNodeControlPlaneDialersKeepOverlayPolicyIsolated(t *testing.T) {
+	previous := overlayCIDRs.Load()
+	defer overlayCIDRs.Store(previous)
+
+	nodeA := &Node{Config: &config.Config{TapIP: "10.77.0.1/24", TapIPv6: "fd42:77::1/64"}}
+	nodeB := &Node{Config: &config.Config{TapIP: "10.88.0.1/24", TapIPv6: "fd42:88::1/64"}}
+	dialerA := nodeControlPlaneDialer(nodeA)
+	dialerB := nodeControlPlaneDialer(nodeB)
+
+	// Simulate a later Node changing the legacy process-wide snapshot.
+	setOverlayCIDRs("10.88.0.0/24", "fd42:88::/64")
+
+	cases := []struct {
+		name string
+		dialer *net.Dialer
+		address string
+		wantControl bool
+	}{
+		{name: "A IPv4 overlay is skipped", dialer: dialerA, address: "10.77.0.9:3478", wantControl: false},
+		{name: "A does not inherit B IPv4 overlay", dialer: dialerA, address: "10.88.0.9:3478", wantControl: true},
+		{name: "B IPv4 overlay is skipped", dialer: dialerB, address: "10.88.0.9:3478", wantControl: false},
+		{name: "B does not inherit A IPv4 overlay", dialer: dialerB, address: "10.77.0.9:3478", wantControl: true},
+		{name: "A IPv6 overlay is skipped", dialer: dialerA, address: "[fd42:77::9]:3478", wantControl: false},
+		{name: "A does not inherit B IPv6 overlay", dialer: dialerA, address: "[fd42:88::9]:3478", wantControl: true},
+		{name: "B IPv6 overlay is skipped", dialer: dialerB, address: "[fd42:88::9]:3478", wantControl: false},
+		{name: "B does not inherit A IPv6 overlay", dialer: dialerB, address: "[fd42:77::9]:3478", wantControl: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := &stunPolicyRawConn{}
+			if err := tc.dialer.Control("udp", tc.address, raw); err != nil {
+				t.Fatalf("socket control returned error: %v", err)
+			}
+			if raw.called != tc.wantControl {
+				t.Fatalf("raw socket Control called = %v, want %v", raw.called, tc.wantControl)
+			}
+		})
+	}
+}
