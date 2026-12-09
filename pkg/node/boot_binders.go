@@ -387,7 +387,7 @@ func bootAllocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.M
 		return nil, fmt.Errorf("parse TURN URL: %w", err)
 	}
 
-	conn, err := newTURNControlConn(ctx)
+	conn, resolvedServerAddr, err := newTURNControlConnForServer(ctx, cfg.ServerAddr, listenerProtectControl)
 	if err != nil {
 		return nil, err
 	}
@@ -395,8 +395,8 @@ func bootAllocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.M
 	turnCfg := turn.ClientConfig{
 		Conn:           conn,
 		LoggerFactory:  logging.NewDefaultLoggerFactory(),
-		STUNServerAddr: cfg.ServerAddr,
-		TURNServerAddr: cfg.ServerAddr,
+		STUNServerAddr: resolvedServerAddr,
+		TURNServerAddr: resolvedServerAddr,
 		Username:       cfg.Username,
 		Password:       cfg.Credential,
 	}

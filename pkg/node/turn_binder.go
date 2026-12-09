@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"sync/atomic"
 	"time"
 
@@ -944,13 +945,72 @@ func hasTURNCredentials(serverURL string) bool {
 // from the wrong NAT and the allocation returned a port nobody could reach.
 // listenerProtectControl is the same hook the transport listeners use, so the
 // socket's protection policy stays consistent with the rest of the node.
-func newTURNControlConn(ctx context.Context) (net.PacketConn, error) {
-	lc := net.ListenConfig{Control: listenerProtectControl}
-	conn, err := lc.ListenPacket(ctx, "udp4", "0.0.0.0:0")
+// resolveTURNServerAddr resolves a TURN endpoint before creating its control
+// socket. Resolving up front is important because Pion receives a pre-created
+// PacketConn and otherwise cannot choose the correct local address family.
+func resolveTURNServerAddr(ctx context.Context, serverAddr string, control func(network, address string, c syscall.RawConn) error) (*net.UDPAddr, error) {
+	host, portText, err := net.SplitHostPort(serverAddr)
 	if err != nil {
-		return nil, fmt.Errorf("create TURN control conn: %w", err)
+		return nil, fmt.Errorf("invalid TURN server address %q: %w", serverAddr, err)
 	}
-	return conn, nil
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid TURN server port %q", portText)
+	}
+	ipHost, zone, _ := strings.Cut(host, "%")
+	if ip := net.ParseIP(ipHost); ip != nil {
+		return &net.UDPAddr{IP: ip, Port: port, Zone: zone}, nil
+	}
+
+	resolver := &net.Resolver{PreferGo: true}
+	if control != nil {
+		resolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			return (&net.Dialer{Control: control}).DialContext(ctx, network, address)
+		}
+	}
+	ips, err := resolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve TURN server %q: %w", host, err)
+	}
+	for _, ip := range ips {
+		if ip.IP != nil {
+			return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
+		}
+	}
+	return nil, fmt.Errorf("resolve TURN server %q: no IP addresses", host)
+}
+
+func turnControlNetwork(ip net.IP) (network, localAddress string, err error) {
+	if ip == nil {
+		return "", "", fmt.Errorf("TURN server IP is nil")
+	}
+	if ip.To4() != nil {
+		return "udp4", "0.0.0.0:0", nil
+	}
+	if ip.To16() != nil {
+		return "udp6", "[::]:0", nil
+	}
+	return "", "", fmt.Errorf("invalid TURN server IP %q", ip)
+}
+
+// newTURNControlConnForServer resolves the remote endpoint and binds a local
+// UDP socket with the matching address family. The returned server address is
+// numeric so Pion does not perform an unprotected second DNS lookup.
+func newTURNControlConnForServer(ctx context.Context, serverAddr string, control func(network, address string, c syscall.RawConn) error) (net.PacketConn, string, error) {
+	remote, err := resolveTURNServerAddr(ctx, serverAddr, control)
+	if err != nil {
+		return nil, "", err
+	}
+	network, localAddress, err := turnControlNetwork(remote.IP)
+	if err != nil {
+		return nil, "", err
+	}
+	lc := net.ListenConfig{Control: control}
+	conn, err := lc.ListenPacket(ctx, network, localAddress)
+	if err != nil {
+		return nil, "", fmt.Errorf("create TURN %s control conn: %w", network, err)
+	}
+	return conn, remote.String(), nil
 }
 
 func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.Multiaddr, error) {
@@ -959,8 +1019,11 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 		return nil, fmt.Errorf("parse TURN URL: %w", err)
 	}
 
-	// Build pion/turn config. Pion v4 requires a pre-created PacketConn.
-	conn, err := newTURNControlConn(ctx)
+	// Resolve and bind using this Node's immutable socket policy. This also
+	// pins DNS lookups to the same physical-network protection policy.
+	nodeCfg := n.config()
+	control := GetSocketControlHookForOverlay("", nodeCfg.TapIP, nodeCfg.TapIPv6)
+	conn, resolvedServerAddr, err := newTURNControlConnForServer(ctx, cfg.ServerAddr, control)
 	if err != nil {
 		return nil, err
 	}
@@ -968,8 +1031,8 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 	turnCfg := turn.ClientConfig{
 		Conn:           conn,
 		LoggerFactory:  logging.NewDefaultLoggerFactory(),
-		STUNServerAddr: cfg.ServerAddr,
-		TURNServerAddr: cfg.ServerAddr,
+		STUNServerAddr: resolvedServerAddr,
+		TURNServerAddr: resolvedServerAddr,
 		Username:       cfg.Username,
 		Password:       cfg.Credential,
 	}

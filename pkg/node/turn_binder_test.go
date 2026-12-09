@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync/atomic"
@@ -358,5 +359,46 @@ func TestTurnRelayAddrKeyAcceptsQUICMultiaddrs(t *testing.T) {
 	}
 	if key, ok := turnRelayAddrKey(invalid); ok {
 		t.Fatalf("turnRelayAddrKey(%q) = %q, true; want unsupported", invalid, key)
+	}
+}
+
+
+func TestResolveTURNServerAddrPreservesIPFamily(t *testing.T) {
+	tests := []struct {
+		name string
+		address string
+		wantIP string
+		wantNetwork string
+	}{
+		{name: "IPv4 literal", address: "192.0.2.10:3478", wantIP: "192.0.2.10", wantNetwork: "udp4"},
+		{name: "IPv6 literal", address: "[2001:db8::10]:3478", wantIP: "2001:db8::10", wantNetwork: "udp6"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, err := resolveTURNServerAddr(context.Background(), tc.address, nil)
+			if err != nil {
+				t.Fatalf("resolveTURNServerAddr() error = %v", err)
+			}
+			if got := addr.IP.String(); got != tc.wantIP {
+				t.Fatalf("resolved IP = %q, want %q", got, tc.wantIP)
+			}
+			network, _, err := turnControlNetwork(addr.IP)
+			if err != nil {
+				t.Fatalf("turnControlNetwork() error = %v", err)
+			}
+			if network != tc.wantNetwork {
+				t.Fatalf("network = %q, want %q", network, tc.wantNetwork)
+			}
+		})
+	}
+}
+
+func TestResolveTURNServerAddrRejectsInvalidEndpoint(t *testing.T) {
+	for _, address := range []string{"turn.example.com", "192.0.2.1:0", "192.0.2.1:70000", "[2001:db8::1]:notaport"} {
+		t.Run(address, func(t *testing.T) {
+			if _, err := resolveTURNServerAddr(context.Background(), address, nil); err == nil {
+				t.Fatalf("resolveTURNServerAddr(%q) unexpectedly succeeded", address)
+			}
+		})
 	}
 }
