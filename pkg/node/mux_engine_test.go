@@ -1229,7 +1229,6 @@ func TestMuxEngineSendRecvTimeoutCleanupIsBounded(t *testing.T) {
 	held := eng.acquirePeerLock(target)
 	select {
 	case err := <-result:
-		eng.releasePeerLock(target, held)
 		if err == nil || !strings.Contains(err.Error(), "request timeout") {
 			t.Fatalf("SendRecv error = %v, want request timeout", err)
 		}
