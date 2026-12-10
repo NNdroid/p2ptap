@@ -378,9 +378,9 @@ func (n *Node) bootRelaySubmit(boot peer.ID, env []byte, onSent, onFail func()) 
 func (n *Node) bootRelayWriteLoop(rc *bootRelayConn) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
-	// Unregister on EVERY exit path, declared before stream.Close so the close
-	// (which wakes the downlink reader) runs first. A failed write drains,
-	// cancels rc and returns: without this bootRelayConns[boot] kept pointing
+	// Unregister on EVERY exit path. The stop/drain defer is registered last,
+	// so it closes admission and fails queued jobs before the stream is closed
+	// and the map entry is removed. A failed write cancels rc and returns: without this bootRelayConns[boot] kept pointing
 	// at a dead conn, so hasBootRelayUplink reported a live uplink for the
 	// whole re-open backoff and relayHopForTarget kept sending every frame for
 	// the target to this boot. The frames were not lost — bootRelaySubmit
