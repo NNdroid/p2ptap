@@ -167,7 +167,9 @@ type SeqSyncMsg struct {
 	// fields a transit hop could substitute ObfPub and MITM the session. The
 	// fix signs ObfPub with the sender's libp2p identity key, which a hop
 	// cannot forge. All three are additive: an older peer ignores them and the
-	// exchange degrades to the (previously-default) unauthenticated ECDH.
+	// fields are additive on the wire. Permissive mode can interoperate with old
+	// peers, while the default strict mode requires canonical v3 signatures before
+	// any key or sequence state is committed.
 	HandshakeVer    uint32 `json:"hv"`        // >= 1 signs ObfPub; >= 2 legacy full-message signature; >= 3 canonical full-message signature
 	ObfPubSig       []byte `json:"opksig"`    // identity-key signature over ObfPub
 	ObfPubSignerPub []byte `json:"opksigner"` // the identity public key the signature is over

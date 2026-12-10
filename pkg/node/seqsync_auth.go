@@ -61,7 +61,7 @@ import (
 // message, which is why strict mode requires v3 independently of the advertised
 // version. A bootstrap node's unsigned, plaintext-only ACK is the sole exception:
 // it does not participate in TAP key negotiation or carry TAP traffic.
-const seqSyncAuthVersion =const seqSyncAuthVersion = uint32(1)
+const seqSyncAuthVersion = uint32(1)
 
 // seqSyncAuthVersion2 is the legacy full-message signature format. It is kept
 // for explicitly permissive interoperability, but its concatenated variable
