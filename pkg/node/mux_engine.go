@@ -59,6 +59,13 @@ type muxEngine struct {
 	handlersClosed bool
 	handlerWG     sync.WaitGroup
 
+	// Control stream readers (both inbound and outbound) are tracked so
+	// shutdown can wait for their read loops after resetting their streams.
+	// Admission and WaitGroup.Add are serialized with shutdown.
+	controlStreamMu      sync.Mutex
+	controlStreamsClosed bool
+	controlStreamWG      sync.WaitGroup
+
 	// Data frames are processed synchronously by each stream reader to
 	// preserve wire order. Independent streams run concurrently.
 	//
@@ -214,7 +221,37 @@ func (e *muxEngine) handleControlStream(s network.Stream) {
 // handleStream reads mux frames from a mux stream and dispatches them to
 // protocol handlers. It serves both directions: streams the node dialed
 // (getOrOpenLocked) and streams a peer opened at us (handleControlStream).
+// admitControlStream reserves one control-stream lifecycle slot. The
+// admission mutex prevents WaitGroup.Add from racing with shutdown Wait.
+func (e *muxEngine) admitControlStream() bool {
+	e.controlStreamMu.Lock()
+	defer e.controlStreamMu.Unlock()
+	if e.controlStreamsClosed {
+		return false
+	}
+	e.controlStreamWG.Add(1)
+	return true
+}
+
+// stopControlStreams permanently closes control-stream admission.
+func (e *muxEngine) stopControlStreams() {
+	e.controlStreamMu.Lock()
+	e.controlStreamsClosed = true
+	e.controlStreamMu.Unlock()
+}
+
+// waitControlStreams waits for all control stream readers admitted before shutdown.
+func (e *muxEngine) waitControlStreams() {
+	e.controlStreamWG.Wait()
+}
+
 func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
+	if !e.admitControlStream() {
+		_ = s.Reset()
+		_ = s.Close()
+		return
+	}
+	defer e.controlStreamWG.Done()
 	defer s.Close()
 	if e.inflightStreams.Add(1) > muxInflightStreamsMax {
 		e.inflightStreams.Add(-1)
