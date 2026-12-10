@@ -218,9 +218,6 @@ func (e *muxEngine) handleControlStream(s network.Stream) {
 	e.handleStream(s, from)
 }
 
-// handleStream reads mux frames from a mux stream and dispatches them to
-// protocol handlers. It serves both directions: streams the node dialed
-// (getOrOpenLocked) and streams a peer opened at us (handleControlStream).
 // admitControlStream reserves one control-stream lifecycle slot. The
 // admission mutex prevents WaitGroup.Add from racing with shutdown Wait.
 func (e *muxEngine) admitControlStream() bool {
@@ -245,6 +242,9 @@ func (e *muxEngine) waitControlStreams() {
 	e.controlStreamWG.Wait()
 }
 
+// handleStream reads mux frames from a mux stream and dispatches them to
+// protocol handlers. It serves both directions: streams the node dialed
+// (getOrOpenLocked) and streams a peer opened at us (handleControlStream).
 func (e *muxEngine) handleStream(s network.Stream, from peer.ID) {
 	if !e.admitControlStream() {
 		_ = s.Reset()
