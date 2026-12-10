@@ -1584,3 +1584,106 @@ func TestMuxEngineDataStreamAdmissionConcurrentWithShutdown(t *testing.T) {
 		t.Fatal("admission succeeded after stopDataStreams")
 	}
 }
+
+
+// TestMuxEngineControlStreamShutdownDrainsAdmittedStreams verifies that
+// shutdown closes control-stream admission and waits for existing readers.
+func TestMuxEngineControlStreamShutdownDrainsAdmittedStreams(t *testing.T) {
+	pipeA, pipeB := net.Pipe()
+	defer pipeB.Close()
+	stream := &netStream{conn: pipeA, id: "control-shutdown", protoID: mux.ControlProtocolID}
+	eng := newMuxEngine(&Node{ctx: context.Background()})
+
+	streamDone := make(chan struct{})
+	go func() {
+		eng.handleStream(stream, peer.ID("control-peer"))
+		close(streamDone)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for eng.inflightStreams.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("control stream was not admitted")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	eng.stopControlStreams()
+
+	lateA, lateB := net.Pipe()
+	late := &resetCloseTrackingNetStream{
+		netStream: &netStream{conn: lateA, id: "late-control", protoID: mux.ControlProtocolID},
+	}
+	eng.handleStream(late, peer.ID("late-peer"))
+	_ = lateB.Close()
+	if !late.reset || !late.closed {
+		t.Fatalf("late control stream reset=%v closed=%v, want both true", late.reset, late.closed)
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		eng.waitControlStreams()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("waitControlStreams returned while an admitted reader was blocked")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	_ = pipeB.Close()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitControlStreams did not finish after the admitted reader exited")
+	}
+	select {
+	case <-streamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("control stream handler did not return")
+	}
+	if got := eng.inflightStreams.Load(); got != 0 {
+		t.Fatalf("inflight streams = %d after drain, want 0", got)
+	}
+	if eng.admitControlStream() {
+		eng.controlStreamWG.Done()
+		t.Fatal("control stream admission reopened after shutdown")
+	}
+}
+
+// TestMuxEngineControlStreamAdmissionConcurrentWithShutdown verifies that
+// concurrent readers cannot add WaitGroup work after shutdown closes admission.
+func TestMuxEngineControlStreamAdmissionConcurrentWithShutdown(t *testing.T) {
+	eng := newMuxEngine(&Node{})
+	const callers = 128
+	start := make(chan struct{})
+	var callersWG sync.WaitGroup
+	callersWG.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer callersWG.Done()
+			<-start
+			if eng.admitControlStream() {
+				eng.controlStreamWG.Done()
+			}
+		}()
+	}
+	close(start)
+	eng.stopControlStreams()
+	callersWG.Wait()
+
+	waitDone := make(chan struct{})
+	go func() {
+		eng.waitControlStreams()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("control stream wait did not complete after admission was closed")
+	}
+	if eng.admitControlStream() {
+		eng.controlStreamWG.Done()
+		t.Fatal("control stream admission succeeded after shutdown")
+	}
+}
