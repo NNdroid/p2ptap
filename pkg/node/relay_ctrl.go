@@ -2,10 +2,12 @@ package node
 
 import (
 	"context"
-	"encoding/json"\n\t"errors"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -505,7 +507,6 @@ func proxyStreams(a, b network.Stream, ctr *ChannelTrafficCounter) {
 func proxyStreamsWithIdle(a, b network.Stream, ctr *ChannelTrafficCounter, idle, check time.Duration) {
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
-	done := make(chan struct{})
 	var closeOnce sync.Once
 	closeBoth := func() {
 		closeOnce.Do(func() {
@@ -568,7 +569,6 @@ func proxyStreamsWithIdle(a, b network.Stream, ctr *ChannelTrafficCounter, idle,
 	}()
 	wg.Wait()
 	close(watchDone)
-	close(done)
 	closeBoth()
 }
 
