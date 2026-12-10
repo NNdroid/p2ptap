@@ -168,7 +168,7 @@ type SeqSyncMsg struct {
 	// fix signs ObfPub with the sender's libp2p identity key, which a hop
 	// cannot forge. All three are additive: an older peer ignores them and the
 	// exchange degrades to the (previously-default) unauthenticated ECDH.
-	HandshakeVer    uint32 `json:"hv"`        // >= 1 ⇒ this sender signs ObfPub; >= 2 ⇒ also signs the message
+	HandshakeVer    uint32 `json:"hv"`        // >= 1 signs ObfPub; >= 2 legacy full-message signature; >= 3 canonical full-message signature
 	ObfPubSig       []byte `json:"opksig"`    // identity-key signature over ObfPub
 	ObfPubSignerPub []byte `json:"opksigner"` // the identity public key the signature is over
 
@@ -177,8 +177,9 @@ type SeqSyncMsg struct {
 	// forgery/replay window: an attacker who captures a valid ack (with a valid
 	// ObfPubSig) can modify MySeq/ConnEpoch/Timestamp to manipulate the
 	// receiver's dedup window, because ObfPubSig only covers ObfPub. MsgSig
-	// covers everything, so any tampering is detected. Present when
-	// HandshakeVer >= 2.
+	// covers everything, so any tampering is detected. V3 uses canonical
+	// length-delimited fields; v2 is retained only for permissive compatibility.
+	// Present when HandshakeVer >= 2.
 	MsgSig []byte `json:"msig,omitempty"`
 }
 
@@ -290,21 +291,22 @@ func (n *Node) buildSeqSyncMsg(msgType string, p peer.ID, myPub []byte) SeqSyncM
 		} else {
 			m.ObfPub = myPub
 			m.ObfAlgos = n.mySupportedAlgos()
-			m.HandshakeVer = seqSyncAuthVersion2
+			m.HandshakeVer = seqSyncAuthVersion
 			m.ObfPubSig = sig
 			m.ObfPubSignerPub = signerPub
 		}
 	}
-	// Sign the entire message (not just ObfPub) so that MySeq, ConnEpoch,
-	// Timestamp, and all Obf* fields are bound to the sender's identity. This
-	// closes the ack forgery/replay window: an attacker who captures a valid
-	// ack (with a valid ObfPubSig) can no longer modify MySeq/ConnEpoch to
-	// manipulate the receiver's dedup window, because MsgSig covers everything.
-	if m.HandshakeVer >= seqSyncAuthVersion2 {
+	// Sign every state-changing handshake message, including plaintext-mode
+	// exchanges. Otherwise a relay could strip ObfPub/ObfAlgos and make a
+	// protected peer look like an unsigned legacy peer. Strict mode rejects the
+	// message if this identity signature cannot be produced.
+	switch msgType {
+	case "sync", "request", "ack":
+		priorVersion := m.HandshakeVer
 		if err := n.signSeqSyncMsg(&m); err != nil {
 			log.Warn("SeqSync: cannot sign message for %s: %v", p.String(), err)
 			m.MsgSig = nil
-			m.HandshakeVer = seqSyncAuthVersion
+			m.HandshakeVer = priorVersion
 		}
 	}
 	return m

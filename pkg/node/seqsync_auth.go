@@ -46,35 +46,31 @@ import (
 // a per-handshake ephemeral or the node key, the offered key must be signed by
 // the origin's identity key.
 //
-// Interop. seqSyncAuthVersion is carried in SeqSyncMsg.HandshakeVer and the
-// fields are ADDITIVE — an older peer simply ignores them and keeps working
-// (unauthenticated, as before). A capable node therefore signs every key it
-// offers, but only REQUIRES a signature when it has reason to believe the
-// counterpart is capable: the counterpart advertised HandshakeVer >= 1, we have
-// previously seen a valid signature from it (obfAuthSticky), or the operator has
-// opted into Obfuscation.RequireAuthKeyExchange. Against a legacy peer we accept
-// unauthenticated and log it, because breaking connectivity is worse than the
-// pre-existing exposure. A signature that is required but invalid fails CLOSED —
-// the cipher is never committed — so the attack outcome is a lost link that is
-// loudly logged, not a silently MITM'd one.
+// Interoperability is explicit rather than implicit. In strict mode (the default),
+// every non-boot SeqSync control message that mutates peer state must carry a v3
+// identity signature over a canonical, length-delimited encoding of the complete
+// message. This prevents a transit hop from stripping the ECDH fields, changing
+// algorithm negotiation, or rewriting sequence/epoch state while making the
+// message look like a legacy plaintext handshake. With strict mode disabled,
+// v1/v2 peers remain accepted for staged rollouts; that mode is intentionally
+// vulnerable to an active relay downgrade.
 //
-// Caveat on the sticky bit (do not read it as closing the downgrade window): it is
-// set only AFTER a signature verified, and a signature is only DEMANDED when
-// requireObfAuth already returned true — which, for a peer with no sticky bit and
-// no operator setting, happens only because the message advertised HandshakeVer >=
-// 1. So a peer that advertises no version and sends no signature can never have its
-// bit set, and a transit hop that strips both can still make a v1 peer look legacy.
-// The sticky bit therefore only stops a peer that has ALREADY advertised v1 from
-// later dropping the version; RequireAuthKeyExchange is the sole thing that closes
-// the window outright.
-const seqSyncAuthVersion = uint32(1)
+// The per-peer sticky bit remains useful in permissive mode: once a peer has
+// demonstrated a signed ECDH key, it cannot silently drop that v1 signature on a
+// later exchange. It cannot protect first contact or authenticate the complete
+// message, which is why strict mode requires v3 independently of the advertised
+// version. A bootstrap node's unsigned, plaintext-only ACK is the sole exception:
+// it does not participate in TAP key negotiation or carry TAP traffic.
+const seqSyncAuthVersion =const seqSyncAuthVersion = uint32(1)
 
-// seqSyncAuthVersion2 indicates that the sender signs the ENTIRE SeqSyncMsg
-// (not just ObfPub). An ack with HandshakeVer >= 2 carries a MsgSig that covers
-// all fields, closing the ack forgery/replay window where an attacker could
-// capture a valid ack (with a valid ObfPubSig) and modify MySeq/ConnEpoch to
-// manipulate the receiver's dedup window.
+// seqSyncAuthVersion2 is the legacy full-message signature format. It is kept
+// for explicitly permissive interoperability, but its concatenated variable
+// fields are not uniquely encoded and it must not be used as the strict format.
 const seqSyncAuthVersion2 = uint32(2)
+
+// seqSyncAuthVersion3 signs the complete message using canonical length-delimited
+// fields. Strict mode requires this version for every non-boot control message.
+const seqSyncAuthVersion3 = uint32(3)
 
 // obfPubSigDomain is prepended to the offered handshake public key before
 // signing, domain-separating these signatures from every other use of the
@@ -217,38 +213,53 @@ func (n *Node) checkObfPubAuth(remotePeer peer.ID, msg SeqSyncMsg) error {
 // identity key (ObfPub signing, boot-relay control frame signing).
 var seqSyncMsgSigDomain = obfuscate.D([]byte{0x38, 0x7a, 0x38, 0x3c, 0x29, 0x38, 0x65, 0x3b, 0x2d, 0x39, 0x3b, 0x31, 0x26, 0x2b, 0x65, 0x25, 0x3b, 0x2f, 0x65, 0x3b, 0x21, 0x2f, 0x48})
 
-// seqSyncMsgSigInput builds the exact byte string signed and verified for a
-// SeqSyncMsg. It covers all fields except MsgSig itself, so any tampering with
-// NodeID, MySeq, ConnEpoch, Timestamp, or the Obf* fields is detected.
+// seqSyncMsgSigInput is the legacy v2 signing input. Keep it byte-for-byte
+// stable so explicitly permissive nodes can verify messages from v2 peers.
 func seqSyncMsgSigInput(m SeqSyncMsg) []byte {
 	buf := make([]byte, 0, 128+len(m.ObfPub)+len(m.ObfAlgos))
 	buf = append(buf, seqSyncMsgSigDomain...)
-	// Type
 	buf = append(buf, m.Type...)
-	// NodeID
 	buf = append(buf, m.NodeID...)
-	// MySeq (8 bytes big-endian)
 	buf = append(buf, encodeUint64BE(m.MySeq)...)
-	// ConnEpoch (8 bytes big-endian)
 	buf = append(buf, encodeUint64BE(m.ConnEpoch)...)
-	// Timestamp (8 bytes big-endian)
 	buf = append(buf, encodeUint64BE(uint64(m.Timestamp))...)
-	// ObfEnabled (1 byte)
 	buf = append(buf, boolByte(m.ObfEnabled))
-	// ObfAlgos
 	buf = append(buf, m.ObfAlgos...)
-	// ObfMode
 	buf = append(buf, m.ObfMode...)
-	// ObfPub
 	buf = append(buf, m.ObfPub...)
-	// HandshakeVer (4 bytes big-endian)
 	buf = append(buf, encodeUint32BE(m.HandshakeVer)...)
-	// ObfPubSig (length-prefixed)
 	buf = append(buf, encodeUint16BE(uint16(len(m.ObfPubSig)))...)
 	buf = append(buf, m.ObfPubSig...)
-	// ObfPubSignerPub (length-prefixed)
 	buf = append(buf, encodeUint16BE(uint16(len(m.ObfPubSignerPub)))...)
 	buf = append(buf, m.ObfPubSignerPub...)
+	return buf
+}
+
+var seqSyncMsgSigDomainV3 = []byte("p2ptap-seqsync-message-v3")
+
+func appendSeqSyncField(dst, field []byte) []byte {
+	dst = append(dst, encodeUint32BE(uint32(len(field)))...)
+	return append(dst, field...)
+}
+
+// seqSyncMsgSigInputV3 encodes every variable-width field with an explicit
+// length. No two different SeqSyncMsg field layouts can share the same signed
+// byte string merely by moving bytes between adjacent fields.
+func seqSyncMsgSigInputV3(m SeqSyncMsg) []byte {
+	buf := make([]byte, 0, 160+len(m.ObfPub)+len(m.ObfAlgos)+len(m.ObfMode)+len(m.ObfPubSig)+len(m.ObfPubSignerPub))
+	buf = append(buf, seqSyncMsgSigDomainV3...)
+	buf = appendSeqSyncField(buf, []byte(m.Type))
+	buf = appendSeqSyncField(buf, []byte(m.NodeID))
+	buf = append(buf, encodeUint64BE(m.MySeq)...)
+	buf = append(buf, encodeUint64BE(m.ConnEpoch)...)
+	buf = append(buf, encodeUint64BE(uint64(m.Timestamp))...)
+	buf = append(buf, boolByte(m.ObfEnabled))
+	buf = appendSeqSyncField(buf, m.ObfAlgos)
+	buf = appendSeqSyncField(buf, []byte(m.ObfMode))
+	buf = appendSeqSyncField(buf, m.ObfPub)
+	buf = append(buf, encodeUint32BE(m.HandshakeVer)...)
+	buf = appendSeqSyncField(buf, m.ObfPubSig)
+	buf = appendSeqSyncField(buf, m.ObfPubSignerPub)
 	return buf
 }
 
@@ -277,35 +288,74 @@ func boolByte(b bool) byte {
 	return 0
 }
 
-// signSeqSyncMsg signs a SeqSyncMsg with this node's identity key and returns
-// the signature. The signature is over all fields except MsgSig itself. If the
-// identity key is unavailable, an error is returned.
+// signSeqSyncMsg signs a SeqSyncMsg with this node's identity key using the
+// canonical v3 full-message encoding. The public key is carried in
+// ObfPubSignerPub so first contact through a relay does not depend on the
+// transport peerstore containing the logical origin's key.
 func (n *Node) signSeqSyncMsg(m *SeqSyncMsg) error {
 	priv := n.identityPrivKey()
 	if priv == nil {
 		return fmt.Errorf("no identity key available to sign SeqSync message")
 	}
-	sig, err := priv.Sign(seqSyncMsgSigInput(*m))
+	pubBytes, err := crypto.MarshalPublicKey(priv.GetPublic())
+	if err != nil {
+		return fmt.Errorf("marshalling SeqSync signer identity key: %w", err)
+	}
+	m.HandshakeVer = seqSyncAuthVersion3
+	m.ObfPubSignerPub = pubBytes
+	sig, err := priv.Sign(seqSyncMsgSigInputV3(*m))
 	if err != nil {
 		return fmt.Errorf("signing SeqSync message: %w", err)
 	}
 	m.MsgSig = sig
-	m.HandshakeVer = seqSyncAuthVersion2
 	return nil
 }
 
-// verifySeqSyncMsg verifies that msg.MsgSig is a valid identity-key signature
-// over the message content by remotePeer. The peer's public key is looked up
-// in the peerstore. Returns nil on success.
+// verifySeqSyncMsg verifies the full-message signature against the logical
+// origin identity. V3 carries its signer public key and binds it to remotePeer;
+// v2 remains verifiable only in explicitly permissive compatibility mode.
 func (n *Node) verifySeqSyncMsg(remotePeer peer.ID, msg SeqSyncMsg) error {
+	if n != nil && n.config().Obfuscation.RequireAuthKeyExchange && msg.HandshakeVer < seqSyncAuthVersion3 {
+		return fmt.Errorf("SeqSync message version %d is below the required canonical version %d", msg.HandshakeVer, seqSyncAuthVersion3)
+	}
 	if len(msg.MsgSig) == 0 {
 		return fmt.Errorf("SeqSync message has no signature")
 	}
-	pub := n.Host.Peerstore().PubKey(remotePeer)
-	if pub == nil {
-		return fmt.Errorf("no public key for peer %s in peerstore", remotePeer.ShortString())
+
+	var pub crypto.PubKey
+	var input []byte
+	if msg.HandshakeVer >= seqSyncAuthVersion3 {
+		if len(msg.ObfPubSignerPub) == 0 {
+			return fmt.Errorf("SeqSync v3 message has no signer public key")
+		}
+		var err error
+		pub, err = crypto.UnmarshalPublicKey(msg.ObfPubSignerPub)
+		if err != nil {
+			return fmt.Errorf("unmarshalling SeqSync signer key: %w", err)
+		}
+		signerID, err := peer.IDFromPublicKey(pub)
+		if err != nil {
+			return fmt.Errorf("deriving SeqSync signer peer ID: %w", err)
+		}
+		if signerID != remotePeer {
+			return fmt.Errorf("SeqSync signer %s does not match logical peer %s", signerID, remotePeer)
+		}
+		input = seqSyncMsgSigInputV3(msg)
+	} else {
+		if msg.HandshakeVer != seqSyncAuthVersion2 {
+			return fmt.Errorf("unsupported signed SeqSync message version %d", msg.HandshakeVer)
+		}
+		if n == nil || n.Host == nil || n.Host.Peerstore() == nil {
+			return fmt.Errorf("no peerstore available to verify legacy SeqSync message")
+		}
+		pub = n.Host.Peerstore().PubKey(remotePeer)
+		if pub == nil {
+			return fmt.Errorf("no public key for peer %s in peerstore", remotePeer.ShortString())
+		}
+		input = seqSyncMsgSigInput(msg)
 	}
-	ok, err := pub.Verify(seqSyncMsgSigInput(msg), msg.MsgSig)
+
+	ok, err := pub.Verify(input, msg.MsgSig)
 	if err != nil {
 		return fmt.Errorf("verifying SeqSync message signature from %s: %w", remotePeer.ShortString(), err)
 	}
@@ -315,15 +365,21 @@ func (n *Node) verifySeqSyncMsg(remotePeer peer.ID, msg SeqSyncMsg) error {
 	return nil
 }
 
-// requireSeqSyncMsgAuth reports whether a message-level signature is MANDATORY
-// for a SeqSyncMsg from peer, given what the message has advertised. Message
-// signing is an ADDITIVE feature (version 2); a peer that hasn't upgraded
-// advertises version 1 and cannot sign messages, so requiring a message
-// signature from it would break interoperability. The signature is required
-// ONLY when the message itself advertises HandshakeVer >= 2, which is the
-// peer's explicit opt-in. The operator flag RequireAuthKeyExchange controls
-// ObfPub signing (version 1) only, not message signing.
-func (n *Node) requireSeqSyncMsgAuth(peer peer.ID, msg SeqSyncMsg) bool {
+// requireSeqSyncMsgAuth reports whether a complete message signature is
+// mandatory. Strict mode requires v3 even if a relay strips every ECDH field
+// and resets HandshakeVer to zero. A configured/discovered boot's plaintext
+// ACK is exempt because the boot never participates in TAP key negotiation.
+func (n *Node) requireSeqSyncMsgAuth(p peer.ID, msg SeqSyncMsg) bool {
+	if n == nil {
+		return msg.HandshakeVer >= seqSyncAuthVersion2
+	}
+	if msg.Type == "ack" && n.isBootstrapPeer(p) && msg.NodeID == p.String() &&
+		!msg.ObfEnabled && len(msg.ObfPub) == 0 {
+		return false
+	}
+	if n.config().Obfuscation.RequireAuthKeyExchange {
+		return true
+	}
 	return msg.HandshakeVer >= seqSyncAuthVersion2
 }
 
