@@ -1481,3 +1481,106 @@ func TestMuxEngineRejectsDataStreamsAboveInflightCap(t *testing.T) {
 		t.Fatalf("inflight streams = %d, want %d", got, muxInflightStreamsMax)
 	}
 }
+
+// TestMuxEngineDataStreamShutdownDrainsAdmittedStreams verifies that shutdown
+// closes admission, rejects late streams, and waits for readers admitted before
+// shutdown to leave their read loop.
+func TestMuxEngineDataStreamShutdownDrainsAdmittedStreams(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pipeA, pipeB := net.Pipe()
+	defer pipeB.Close()
+	stream := &netStream{conn: pipeA, id: "data-shutdown", protoID: mux.DataProtocolID}
+	eng := newMuxEngine(&Node{ctx: ctx})
+
+	streamDone := make(chan struct{})
+	go func() {
+		eng.handleDataStream(stream)
+		close(streamDone)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for eng.inflightStreams.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("data stream was not admitted")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	eng.stopDataStreams()
+
+	lateA, lateB := net.Pipe()
+	late := &resetCloseTrackingNetStream{
+		netStream: &netStream{conn: lateA, id: "late-data", protoID: mux.DataProtocolID},
+	}
+	eng.handleDataStream(late)
+	_ = lateB.Close()
+	if !late.reset || !late.closed {
+		t.Fatalf("late stream reset=%v closed=%v, want both true", late.reset, late.closed)
+	}
+
+	// Closing the remote end releases the already-admitted reader. The wait
+	// must not return before that handler has completed its deferred cleanup.
+	_ = pipeB.Close()
+	waitDone := make(chan struct{})
+	go func() {
+		eng.waitDataStreams()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitDataStreams did not finish after the admitted reader exited")
+	}
+	select {
+	case <-streamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("data stream handler did not return")
+	}
+	if got := eng.inflightStreams.Load(); got != 0 {
+		t.Fatalf("inflight streams = %d after drain, want 0", got)
+	}
+	if eng.admitDataStream() {
+		eng.dataStreamWG.Done()
+		t.Fatal("data stream admission reopened after shutdown")
+	}
+}
+
+// TestMuxEngineDataStreamAdmissionConcurrentWithShutdown verifies that
+// concurrent admission cannot add WaitGroup work after shutdown closes the
+// admission gate.
+func TestMuxEngineDataStreamAdmissionConcurrentWithShutdown(t *testing.T) {
+	eng := newMuxEngine(&Node{})
+	const callers = 128
+	start := make(chan struct{})
+	var callersWG sync.WaitGroup
+	callersWG.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer callersWG.Done()
+			<-start
+			if eng.admitDataStream() {
+				eng.dataStreamWG.Done()
+			}
+		}()
+	}
+	close(start)
+	eng.stopDataStreams()
+	callersWG.Wait()
+
+	waitDone := make(chan struct{})
+	go func() {
+		eng.waitDataStreams()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("data stream wait did not complete after admission was closed")
+	}
+	if eng.admitDataStream() {
+		eng.dataStreamWG.Done()
+		t.Fatal("admission succeeded after stopDataStreams")
+	}
+}

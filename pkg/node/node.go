@@ -4693,6 +4693,7 @@ func (n *Node) Close() error {
 	// admitted are accounted for by muxEngine.waitHandlers below.
 	if n.muxEngine != nil {
 		n.muxEngine.stopHandlers()
+		n.muxEngine.stopDataStreams()
 	}
 
 	// Wake any blocked boot-relay control-stream readers (SeqSync/Meta/Echo
@@ -4804,6 +4805,7 @@ func (n *Node) Close() error {
 		n.wg.Wait()
 		if n.muxEngine != nil {
 			n.muxEngine.waitHandlers()
+			n.muxEngine.waitDataStreams()
 		}
 		close(wgDone)
 	}()
