@@ -27,11 +27,17 @@ type netStream struct {
 
 type resetTrackingStream struct {
 	network.Stream
-	reset bool
+	reset  bool
+	closed bool
 }
 
 func (s *resetTrackingStream) Reset() error {
 	s.reset = true
+	return nil
+}
+
+func (s *resetTrackingStream) Close() error {
+	s.closed = true
 	return nil
 }
 
@@ -527,6 +533,26 @@ func TestMuxEngineHandleStreamRemovesPeerOnEOF(t *testing.T) {
 	eng.mu.Unlock()
 	if exists {
 		t.Fatal("stream should be removed from e.streams after EOF")
+	}
+}
+
+// TestMuxEngineRejectsStreamsAboveInflightCap verifies admission is bounded
+// and that rejecting an over-cap stream does not leak an inflight slot.
+func TestMuxEngineRejectsStreamsAboveInflightCap(t *testing.T) {
+	eng := newMuxEngine(&Node{})
+	eng.inflightStreams.Store(muxInflightStreamsMax)
+
+	s := &resetTrackingStream{}
+	eng.handleStream(s, peer.ID("over-cap-peer"))
+
+	if !s.reset {
+		t.Fatal("over-cap stream was not reset")
+	}
+	if !s.closed {
+		t.Fatal("rejected stream was not closed")
+	}
+	if got := eng.inflightStreams.Load(); got != muxInflightStreamsMax {
+		t.Fatalf("inflight stream count = %d after rejection, want %d", got, muxInflightStreamsMax)
 	}
 }
 
