@@ -3,9 +3,11 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -37,12 +39,12 @@ const relayCtrlHeaderReadDeadline = 30 * time.Second
 // anti-spoof gate below the header read still applies to every admitted stream).
 const relayCtrlInflightMax = 64
 
-// relayTunnelIdleTimeout is the per-direction idle bound on a transit tunnel's
-// byte copy. A half-open peer (accepts the tunnel but never sends, never closes)
-// would otherwise pin the two streams and two goroutines forever — and, once
+// relayTunnelIdleTimeout is the shared idle bound on a transit tunnel. A
+// half-open peer (accepts the tunnel but never sends, never closes) would
+// otherwise pin the two streams and two goroutines forever — and, once
 // relayCtrlInflightMax such tunnels accumulate, every new tunnel is refused.
-// Copying with a refreshed read deadline recovers the slot after the idle bound
-// without killing a genuinely active tunnel, whose reads keep resetting it.
+// Activity in either direction keeps the tunnel alive; only a tunnel with no
+// successfully forwarded bytes in either direction is reaped.
 const relayTunnelIdleTimeout = 5 * time.Minute
 
 // RelayCtrlHeader is the self-delimiting (length-prefixed) header carried on
@@ -496,53 +498,91 @@ func (n *Node) dispatchRelayCtrlInner(s network.Stream, origin peer.ID, proto pr
 // channel counter (the DCUtR card) so the WebUI reflects real relay-tunnel
 // traffic instead of a hardcoded 0.
 func proxyStreams(a, b network.Stream, ctr *ChannelTrafficCounter) {
+	proxyStreamsWithIdle(a, b, ctr, relayTunnelIdleTimeout, time.Second)
+}
+
+// proxyStreamsWithIdle keeps one shared activity clock for both directions.
+// A quiet reverse path is normal for request/response and one-way control
+// streams; only a tunnel that is quiet in BOTH directions is considered idle.
+func proxyStreamsWithIdle(a, b network.Stream, ctr *ChannelTrafficCounter, idle, check time.Duration) {
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = a.Close()
+			_ = b.Close()
+		})
+	}
+
+	watchDone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(check)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchDone:
+				return
+			case now := <-ticker.C:
+				last := time.Unix(0, lastActivity.Load())
+				if now.Sub(last) >= idle {
+					closeBoth()
+					return
+				}
+			}
+		}
+	}()
+
+	copyDirection := func(dst, src network.Stream, record func(uint64)) {
+		n, err := io.Copy(activityWriter{dst: dst, lastActivity: &lastActivity}, src)
+		if record != nil {
+			record(uint64(n))
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			closeBoth()
+			return
+		}
+		// Preserve stream half-close: EOF in one direction must not prevent
+		// the peer from sending its final response in the opposite direction.
+		if err := dst.CloseWrite(); err != nil {
+			closeBoth()
+		}
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := copyStreamWithIdle(b, a, relayTunnelIdleTimeout)
+		var record func(uint64)
 		if ctr != nil {
-			ctr.RecordTx(1, uint64(n))
+			record = func(n uint64) { ctr.RecordTx(1, n) }
 		}
-		_ = b.CloseWrite()
+		copyDirection(b, a, record)
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := copyStreamWithIdle(a, b, relayTunnelIdleTimeout)
+		var record func(uint64)
 		if ctr != nil {
-			ctr.RecordRx(1, uint64(n))
+			record = func(n uint64) { ctr.RecordRx(1, n) }
 		}
-		_ = a.CloseWrite()
+		copyDirection(a, b, record)
 	}()
 	wg.Wait()
+	close(watchDone)
+	closeBoth()
 }
 
-// copyStreamWithIdle copies src→dst while refreshing src's read deadline before
-// every chunk. A live tunnel keeps the deadline moving, so idle-bound only
-// fires when no byte has crossed in either direction for the whole bound — the
-// half-open case. The chunk buffer is per tunnel, not per frame, so the copy
-// path stays allocation-light at tunnel rates.
-func copyStreamWithIdle(dst, src network.Stream, idle time.Duration) (int64, error) {
-	buf := make([]byte, 32*1024)
-	var total int64
-	for {
-		if err := src.SetReadDeadline(time.Now().Add(idle)); err != nil {
-			return total, err
-		}
-		n, rerr := src.Read(buf)
-		if n > 0 {
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return total, werr
-			}
-			total += int64(n)
-		}
-		if rerr != nil {
-			if rerr == io.EOF {
-				return total, nil
-			}
-			return total, rerr
-		}
+type activityWriter struct {
+	dst          io.Writer
+	lastActivity *atomic.Int64
+}
+
+func (w activityWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.lastActivity.Store(time.Now().UnixNano())
 	}
+	return n, err
 }
 
 // logicalPeerStream wraps a network.Stream so that RemotePeer() (and
