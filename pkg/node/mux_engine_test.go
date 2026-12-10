@@ -477,6 +477,54 @@ func TestMuxEngineInvalidateNilReceiver(t *testing.T) {
 	// Should not panic.
 }
 
+// TestMuxEngineDataFrameAdmissionAccounting verifies that a data frame
+// rejected at the global in-flight cap does not consume a slot, while an
+// admitted unknown frame releases its slot on the default dispatch path.
+func TestMuxEngineDataFrameAdmissionAccounting(t *testing.T) {
+	tests := []struct {
+		name      string
+		initial   int64
+		wantFinal int64
+	}{
+		{name: "over cap is rejected", initial: muxInflightDataFramesMax, wantFinal: muxInflightDataFramesMax},
+		{name: "admitted unknown kind releases slot", initial: 0, wantFinal: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pipeA, pipeB := net.Pipe()
+			s := &netStream{conn: pipeA, id: "data-admission", protoID: mux.DataProtocolID}
+			eng := newMuxEngine(&Node{})
+			eng.inflightDataFrames.Store(tt.initial)
+
+			done := make(chan struct{})
+			go func() {
+				eng.handleDataStream(s)
+				close(done)
+			}()
+
+			if _, err := mux.WriteDataFrame(pipeB, 0xFF, []byte("test")); err != nil {
+				_ = pipeA.Close()
+				_ = pipeB.Close()
+				t.Fatalf("write data frame: %v", err)
+			}
+			_ = pipeB.Close()
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				_ = pipeA.Close()
+				t.Fatal("data stream handler did not exit after peer close")
+			}
+			_ = pipeA.Close()
+
+			if got := eng.inflightDataFrames.Load(); got != tt.wantFinal {
+				t.Fatalf("inflight data frames = %d, want %d", got, tt.wantFinal)
+			}
+		})
+	}
+}
+
 // TestMuxEngineHandleStreamRemovesPeerOnEOF verifies that handleStream removes
 // the peer from e.streams when the stream is closed (EOF).
 func TestMuxEngineHandleStreamRemovesPeerOnEOF(t *testing.T) {
