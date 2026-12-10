@@ -99,3 +99,20 @@ func TestProxyStreamsSharedIdleAndHalfClose(t *testing.T) {
 		t.Fatal("proxy did not exit after both directions reached EOF")
 	}
 }
+
+func TestProxyStreamsClosesBothLegsAfterGlobalIdle(t *testing.T) {
+	a, b := newProxyTestStreamPair()
+	done := make(chan struct{})
+	go func() {
+		proxyStreamsWithIdle(a, b, nil, 60*time.Millisecond, 5*time.Millisecond)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("idle relay tunnel was not closed")
+	}
+	if _, err := a.Write([]byte("after-close")); err == nil {
+		t.Fatal("write succeeded after idle watchdog closed the tunnel")
+	}
+}
