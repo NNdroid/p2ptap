@@ -500,7 +500,7 @@ func (n *Node) handleBootRelayDownlink(s network.Stream, boot peer.ID) {
 // bootRelayDecScratchPool recycles the boot-relay downlink decrypt scratch: one
 // pooled plaintext-frame buffer per in-flight envelope instead of a fresh
 // allocation per frame. Package-level because handleBootRelayFrame is reached
-// from both the per-conn uplink read loop and the mux worker pool, and bare
+// from both the per-conn uplink read loop and the mux data-stream reader, and bare
 // test Nodes must get a working pool without construction wiring.
 var bootRelayDecScratchPool = sync.Pool{
 	New: func() any { b := make([]byte, 0, 9600); return &b },

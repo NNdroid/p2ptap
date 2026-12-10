@@ -13,11 +13,9 @@ import (
 // handleRelayStream, so a jumbo frame needs at most one grow.
 const muxDecScratchCap = 9600
 
-// muxDecScratchPool recycles the per-frame decrypt scratch. The data channel
-// forks one handler goroutine per frame, so each frame got a fresh 9.6 KiB
-// heap allocation even though the buffer is used for a single decrypt and then
-// discarded. Each handler owns its scratch exclusively for its lifetime, which
-// is what makes pooling safe here.
+// muxDecScratchPool recycles the per-frame decrypt scratch across independent
+// data-stream reader goroutines. Each frame handler runs synchronously on its
+// stream's reader and owns its scratch until that handler returns.
 var muxDecScratchPool = sync.Pool{
 	New: func() any {
 		return new([muxDecScratchCap]byte)
@@ -48,10 +46,10 @@ func releaseMuxDecScratch(b []byte) {
 // tracks no per-peer state either — the engine's streams map holds only control
 // streams.
 //
-// inflight is the engine's data-frame fan-out counter (see
-// muxInflightDataFramesMax): handleDataStream pre-increments it before forking
-// and passes it in so the handler decrements exactly once, no matter how it
-// exits. The counter is a plain atomic pointer-sized value, never copied.
+// inflight is the engine's active data-frame counter (see
+// muxInflightDataFramesMax). handleDataStream reserves one slot before calling
+// a handler synchronously; the handler releases it exactly once on every exit
+// path. The counter is a plain atomic pointer-sized value, never copied.
 
 // handleDataMuxVTP handles a VTP frame arriving on the unified mux data channel
 // (/p2ptap/data/1.0.0, kind 0x00). It runs the frame through the exact same RX
@@ -63,7 +61,7 @@ func releaseMuxDecScratch(b []byte) {
 // count into handleDirectFrame would double-count a frame once per transport.
 func (n *Node) handleDataMuxVTP(s network.Stream, from peer.ID, payload []byte, label, path string, inflight *atomic.Int64) {
 	defer func() {
-		// Return the fan-out slot no matter how the handler exits, and contain
+		// Return the active-frame slot no matter how the handler exits, and contain
 		// a panic to this one frame: without recover a fault in the RX pipeline
 		// (bad buffer, nil table) would terminate the whole node, and a leaked
 		// slot would eventually starve every data frame on the channel.
