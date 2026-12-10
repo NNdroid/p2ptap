@@ -603,7 +603,7 @@ window.p2ptapLocales["es"] = {
   obfs_strict_key_lbl: "Negociación estricta de claves (PFS)",
   obfs_strict_key_desc: "Prohíbe retroceder a la clave de nodo de larga duración. Cada par de peers debe derivar su propio cifrado con una clave ECDH efímera de un solo uso; de lo contrario ese peer permanece en texto plano. Refuerza el aislamiento de claves por par.",
   obfs_auth_key_lbl: "Requerir intercambio de claves autenticado",
-  obfs_auth_key_desc: "Exige que la clave ECDH de cada peer esté firmada con su propia clave de identidad, de modo que un salto de reenvío no pueda sustituir su propia clave y colocarse en el medio de la conexión cifrada. La firma de claves siempre está activada; esta opción solo la exige a los peers que no anuncian soporte. Actívala solo después de actualizar todos los peers: los peers antiguos no pueden firmar y perderían la conectividad cifrada.",
+  obfs_auth_key_desc: "Exige que cada peer que no sea boot firme el mensaje de control SeqSync completo con su clave de identidad. Así, un relay no puede eliminar campos ECDH ni modificar secuencias/épocas para degradar el enlace. El modo estricto exige la firma canónica v3 de todos los peers de la malla; se rechazan las versiones antiguas. Desactiva esta opción solo durante una migración gradual: el modo permisivo permite ataques de degradación mediante relay.",
   packet_rate_title: "📊 Distribución de tasa de paquetes (Tx / Rx)",
   pcap_layer_frame: "Trama",
   pcap_layer_tree: "Análisis de protocolo",

@@ -645,7 +645,7 @@ window.p2ptapLocales["zh-CN"] = {
   obfs_strict_key_lbl: "严格密钥协商 (PFS)",
   obfs_strict_key_desc: "禁止回退到长期节点密钥。每对 peer 必须用一次性 ECDH 临时密钥各自派生独立的加密套件，否则该 peer 保持明文。强化每对密钥隔离。",
   obfs_auth_key_lbl: "要求认证密钥交换",
-  obfs_auth_key_desc: "要求每个 peer 的 ECDH 密钥都由其自身身份密钥签名，使中继跳无法替换自己的密钥而坐在加密链路中间。密钥签名始终开启；此选项只是要求未声明支持的 peer 也必须签名。仅在全部 peer 升级后启用 —— 旧版 peer 无法签名，会丢失加密连通性。",
+  obfs_auth_key_desc: "要求每个非 Boot peer 使用自身身份密钥签署完整的 SeqSync 控制消息，防止中继剥除 ECDH 字段或篡改序列号/epoch 来降级连接。严格模式要求所有 mesh peer 使用规范 v3 签名；旧版本 peer 将被拒绝。仅在分阶段兼容旧版本时关闭此选项；关闭后会重新允许中继降级攻击。",
   bootstrap_lbl: "Bootstrap 中继节点",
   section_identity: "节点身份",
   section_identity_desc: "此节点的名称与加密设置",

@@ -603,7 +603,7 @@ window.p2ptapLocales["de"] = {
   obfs_strict_key_lbl: "Strenge Schlüsselaushandlung (PFS)",
   obfs_strict_key_desc: "Fallback auf den langlebigen Knotenschlüssel verbieten. Jedes Peer-Paar muss einen eigenen Cipher aus einem einmaligen ECDH-Ephemeralschlüssel ableiten, sonst bleibt dieses Peer-Paar im Klartext. Härtet die Schlüsselisolation pro Peer.",
   obfs_auth_key_lbl: "Authentifizierte Schlüsselaushandlung erforderlich",
-  obfs_auth_key_desc: "Fordert an, dass der ECDH-Schlüssel jedes Peers von seinem eigenen Identitätsschlüssel signiert wird, damit ein Transithop seinen eigenen Schlüssel einschleusen und sich in die Mitte der verschlüsselten Verbindung setzen kann. Das Schlüsselsignieren ist immer aktiviert; diese Option erzwingt es nur gegenüber Peers, die keine Unterstützung melden. Nur aktivieren, nachdem alle Peers aktualisiert wurden — ältere Peers können nicht signieren und verlieren die verschlüsselte Verbindung.",
+  obfs_auth_key_desc: "Verlangt, dass jeder Nicht-Boot-Peer die vollständige SeqSync-Steuernachricht mit seinem Identitätsschlüssel signiert. So kann ein Relay keine ECDH-Felder entfernen oder Sequenz-/Epoch-Werte ändern, um die Verbindung herabzustufen. Der strikte Modus verlangt die kanonische v3-Signatur von allen Mesh-Peers; ältere Versionen werden abgewiesen. Nur für eine gestaffelte Migration deaktivieren; der permissive Modus erlaubt Relay-Downgrades.",
   packet_rate_title: "📊 Paketraten-Verteilung (Tx / Rx)",
   pcap_layer_frame: "Frame",
   pcap_layer_tree: "Protokoll-Analyse",

@@ -196,26 +196,17 @@ type ObfuscationConfig struct {
 	// key isolation; disable (default) for smoother interop with re-syncs.
 	StrictKeyNegotiation bool `json:"strict_key_negotiation"`
 
-	// RequireAuthKeyExchange (default true) makes an identity-signed key
-	// exchange MANDATORY for every peer, instead of only for peers that
-	// advertise HandshakeVer >= 1 or that have previously signed successfully.
+	// RequireAuthKeyExchange (default true) requires a canonical v3 identity
+	// signature over every state-changing SeqSync message from every non-boot
+	// peer. The signature covers the complete message with length-delimited
+	// variable fields, so a relay cannot strip ECDH fields, rewrite algorithm
+	// negotiation, or alter sequence/epoch state while preserving the signature.
 	//
-	// SeqSync's ECDH is unauthenticated by itself: a transit relay hop —
-	// which the libp2p transport authenticates, but whose Origin claim is not
-	// — can substitute its own ephemeral key for each peer's and land on two
-	// sessions it can both decrypt. The fix signs ObfPub with each peer's
-	// libp2p identity key (see pkg/node/seqsync_auth.go), which a hop cannot
-	// forge. Signing is always ON; this flag only controls whether a signature
-	// is REQUIRED when a peer does not advertise it.
-	//
-	// Left false (default) for interop: a legacy peer that predates the
-	// feature advertises no version, and requiring a signature there would
-	// refuse the handshake and drop encrypted connectivity across a mixed
-	// fleet. Set true on a fleet where EVERY peer has been upgraded — it is
-	// the only setting that closes the downgrade window on a first-ever
-	// contact, since per-peer stickiness cannot know about a peer it has
-	// never signed with. Enable for a hard boundary; disable for smoother
-	// rollout alongside older peers.
+	// This strict default intentionally requires all mesh peers to run a version
+	// that supports v3. Set false only for a staged rollout with older v1/v2 peers;
+	// permissive mode accepts legacy messages and is vulnerable to active relay
+	// downgrade. The configured boot's plaintext-only ACK remains exempt because
+	// the boot does not participate in TAP key negotiation or carry TAP traffic.
 	RequireAuthKeyExchange bool `json:"require_auth_key_exchange"`
 }
 
@@ -515,12 +506,11 @@ func DefaultConfig() *Config {
 			MaxFragSize:  0,
 			Algorithm:   "auto",
 			StrictKeyNegotiation: true,
-			// RequireAuthKeyExchange is ON by default: an identity-signed key
-			// exchange is mandatory, closing the downgrade window where a
-			// transit hop could strip HandshakeVer/ObfPubSig and make a v1 peer
-			// look legacy (an unsigned handshake is never committed). This
-			// refuses peers that predate the signature feature — accepted, we
-			// no longer carry a legacy-accepting path.
+			// RequireAuthKeyExchange is ON by default: every state-changing
+			// SeqSync message must carry a canonical v3 identity signature,
+			// including when a relay strips all ECDH fields and makes the
+			// exchange look plaintext-only. Legacy v1/v2 peers are refused
+			// unless the operator explicitly enables permissive compatibility.
 			RequireAuthKeyExchange: true,
 		},
 		ExitNode: ExitNodeConfig{

@@ -670,7 +670,7 @@ window.p2ptapLocales["zh-TW"] = {
   obfs_strict_key_lbl: "嚴格密鑰協商 (PFS)",
   obfs_strict_key_desc: "禁止回退到長期節點密鑰。每對 peer 必須用一次性 ECDH 臨時密鑰各自派生獨立的加密套件，否則該 peer 保持明文。強化每對密鑰隔離。",
   obfs_auth_key_lbl: "要求認證密鑰交換",
-  obfs_auth_key_desc: "要求每個 peer 的 ECDH 密鑰都由其自身身份密鑰簽名，使中繼跳無法替換自己的密鑰而坐在加密鏈路中間。密鑰簽名始終開啟；此選項只是要求未聲明支援的 peer 也必須簽名。僅在全部 peer 升級後啟用 —— 舊版 peer 無法簽名，會遺失加密連通性。",
+  obfs_auth_key_desc: "要求每個非 Boot peer 使用自身身分金鑰簽署完整的 SeqSync 控制訊息，防止中繼剝除 ECDH 欄位或竄改序列號/epoch 來降級連線。嚴格模式要求所有 mesh peer 使用規範 v3 簽章；舊版本 peer 將被拒絕。僅在分階段相容舊版本時關閉此選項；關閉後會重新允許中繼降級攻擊。",
   packet_rate_title: "📊 封包速率分佈（傳送 / 接收）",
   pcap_layer_frame: "幀",
   pcap_layer_tree: "協定解析",

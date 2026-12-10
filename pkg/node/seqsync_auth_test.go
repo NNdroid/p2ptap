@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"p2ptap/pkg/config"
+	"p2ptap/pkg/obfuscate"
 )
 
 // genIdentity mints an Ed25519 identity key pair and returns it with the peer
@@ -285,6 +287,122 @@ func TestSeqSyncMsgWireCompat(t *testing.T) {
 	}
 	if !bytes.Equal(back.ObfPub, fresh.ObfPub) {
 		t.Error("ObfPub did not round-trip")
+	}
+}
+
+
+// TestSeqSyncMsgV3EncodingBindsVariableFieldBoundaries demonstrates the v2
+// concatenation ambiguity and proves the v3 encoding removes it.
+func TestSeqSyncMsgV3EncodingBindsVariableFieldBoundaries(t *testing.T) {
+	msg := SeqSyncMsg{
+		Type: "sync", NodeID: "peer-a", MySeq: 7, ConnEpoch: 42, Timestamp: 1234,
+		ObfEnabled: true,
+		ObfAlgos: []byte{obfuscate.ObfAlgoChaCha20, obfuscate.ObfAlgoAESGCM, obfuscate.ObfAlgoNone},
+		ObfMode: "random", ObfPub: []byte{0x04, 0x01, 0x02}, HandshakeVer: seqSyncAuthVersion3,
+	}
+	stripped := msg
+	stripped.ObfAlgos = nil
+	stripped.ObfMode = string(msg.ObfAlgos) + msg.ObfMode
+
+	if !bytes.Equal(seqSyncMsgSigInput(msg), seqSyncMsgSigInput(stripped)) {
+		t.Fatal("test setup: legacy v2 input should expose the adjacent-field ambiguity")
+	}
+	if bytes.Equal(seqSyncMsgSigInputV3(msg), seqSyncMsgSigInputV3(stripped)) {
+		t.Fatal("v3 canonical input must distinguish ObfAlgos from ObfMode")
+	}
+}
+
+// TestSeqSyncMsgV3SignatureCoversPlaintextDowngradeFields verifies that
+// removing all ECDH fields from a signed message invalidates its full signature.
+func TestSeqSyncMsgV3SignatureCoversPlaintextDowngradeFields(t *testing.T) {
+	priv, _ := genIdentity(t)
+	pubBytes, err := crypto.MarshalPublicKey(priv.GetPublic())
+	if err != nil {
+		t.Fatalf("marshal identity public key: %v", err)
+	}
+	msg := SeqSyncMsg{
+		Type: "sync", NodeID: peerIDOf(t, priv).String(), MySeq: 7, ConnEpoch: 42,
+		Timestamp: 1234, ObfEnabled: true,
+		ObfAlgos: []byte{obfuscate.ObfAlgoChaCha20, obfuscate.ObfAlgoAESGCM, obfuscate.ObfAlgoNone},
+		ObfMode: "random", ObfPub: []byte{0x04, 0x01, 0x02},
+		HandshakeVer: seqSyncAuthVersion3, ObfPubSignerPub: pubBytes,
+	}
+	sig, err := priv.Sign(seqSyncMsgSigInputV3(msg))
+	if err != nil {
+		t.Fatalf("sign v3 message: %v", err)
+	}
+	stripped := msg
+	stripped.ObfEnabled = false
+	stripped.ObfAlgos = nil
+	stripped.ObfPub = nil
+	stripped.ObfPubSig = nil
+	stripped.ObfMode = string(msg.ObfAlgos) + msg.ObfMode
+	if ok, err := priv.GetPublic().Verify(seqSyncMsgSigInputV3(stripped), sig); err != nil || ok {
+		t.Fatalf("stripping ECDH fields must invalidate v3 signature, ok=%v err=%v", ok, err)
+	}
+}
+
+// TestSeqSyncMsgV3SignVerifyWithoutECDH proves plaintext-mode SeqSync control
+// messages still carry an identity signature when strict mode is enabled.
+func TestSeqSyncMsgV3SignVerifyWithoutECDH(t *testing.T) {
+	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("create libp2p host: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	n := &Node{Host: h, Config: config.DefaultConfig()}
+	msg := SeqSyncMsg{Type: "sync", NodeID: h.ID().String(), Timestamp: time.Now().UnixMilli()}
+	if err := n.signSeqSyncMsg(&msg); err != nil {
+		t.Fatalf("sign plaintext-mode SeqSync message: %v", err)
+	}
+	if msg.HandshakeVer != seqSyncAuthVersion3 || len(msg.MsgSig) == 0 || len(msg.MsgSigV3) == 0 || len(msg.ObfPubSignerPub) == 0 {
+		t.Fatalf("plaintext-mode message not fully signed: version=%d legacy_sig=%d v3_sig=%d signer=%d",
+			msg.HandshakeVer, len(msg.MsgSig), len(msg.MsgSigV3), len(msg.ObfPubSignerPub))
+	}
+	if ok, err := h.Peerstore().PubKey(h.ID()).Verify(seqSyncMsgSigInput(msg), msg.MsgSig); err != nil || !ok {
+		t.Fatalf("v3 message must also carry a valid legacy v2 signature, ok=%v err=%v", ok, err)
+	}
+	if !n.requireSeqSyncMsgAuth(h.ID(), msg) {
+		t.Fatal("strict mode must require the full message signature")
+	}
+	if err := n.verifySeqSyncMsg(h.ID(), msg); err != nil {
+		t.Fatalf("verify signed plaintext-mode message: %v", err)
+	}
+	downgraded := msg
+	downgraded.HandshakeVer = seqSyncAuthVersion2
+	if err := n.verifySeqSyncMsg(h.ID(), downgraded); err == nil {
+		t.Fatal("strict mode must reject a v3 signature downgraded to legacy v2")
+	}
+}
+
+// TestRequireSeqSyncMsgAuthRejectsStrippedHandshake proves strict mode does not
+// infer legacy compatibility merely because a relay removed every ECDH field.
+func TestRequireSeqSyncMsgAuthRejectsStrippedHandshake(t *testing.T) {
+	_, id := genIdentity(t)
+	n := minimalAuthNode(true)
+	stripped := SeqSyncMsg{Type: "sync", NodeID: id.String(), ObfEnabled: false}
+	if !n.requireSeqSyncMsgAuth(id, stripped) {
+		t.Fatal("strict mode must require a full signature even with no ObfPub")
+	}
+	if err := n.verifySeqSyncMsg(id, stripped); err == nil {
+		t.Fatal("strict mode must reject a stripped unsigned handshake")
+	}
+}
+
+// TestRequireSeqSyncMsgAuthAllowsBootPlaintextAck preserves the boot node's
+// intentionally plaintext-only ACK; it never negotiates or carries TAP keys.
+func TestRequireSeqSyncMsgAuthAllowsBootPlaintextAck(t *testing.T) {
+	_, bootID := genIdentity(t)
+	n := minimalAuthNode(true)
+	n.Config.BootstrapPeers = append(n.Config.BootstrapPeers,
+		"/ip4/127.0.0.1/tcp/4001/p2p/"+bootID.String())
+	ack := SeqSyncMsg{Type: "ack", NodeID: bootID.String(), ObfEnabled: false}
+	if n.requireSeqSyncMsgAuth(bootID, ack) {
+		t.Fatal("configured boot's plaintext-only ACK must remain compatible")
+	}
+	ack.ObfEnabled = true
+	if !n.requireSeqSyncMsgAuth(bootID, ack) {
+		t.Fatal("an encrypted boot ACK must not use the plaintext-only exception")
 	}
 }
 
