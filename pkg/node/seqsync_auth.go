@@ -308,6 +308,12 @@ func (n *Node) signSeqSyncMsg(m *SeqSyncMsg) error {
 		return fmt.Errorf("signing SeqSync message: %w", err)
 	}
 	m.MsgSig = sig
+	legacySig, err := priv.Sign(seqSyncMsgSigInput(*m))
+	if err != nil {
+		return fmt.Errorf("signing legacy-compatible SeqSync message: %w", err)
+	}
+	m.MsgSig = legacySig
+	m.MsgSigV3 = sig
 	return nil
 }
 
@@ -324,12 +330,17 @@ func (n *Node) verifySeqSyncMsg(remotePeer peer.ID, msg SeqSyncMsg) error {
 	if strict && msg.HandshakeVer < seqSyncAuthVersion3 {
 		return fmt.Errorf("SeqSync message version %d is below the required canonical version %d", msg.HandshakeVer, seqSyncAuthVersion3)
 	}
-	if len(msg.MsgSig) == 0 {
+	if msg.HandshakeVer >= seqSyncAuthVersion3 {
+		if len(msg.MsgSig) == 0 || len(msg.MsgSigV3) == 0 {
+			return fmt.Errorf("SeqSync v3 message is missing a compatibility or canonical signature")
+		}
+	} else if len(msg.MsgSig) == 0 {
 		return fmt.Errorf("SeqSync message has no signature")
 	}
 
 	var pub crypto.PubKey
 	var input []byte
+	var signature []byte
 	if msg.HandshakeVer >= seqSyncAuthVersion3 {
 		if len(msg.ObfPubSignerPub) == 0 {
 			return fmt.Errorf("SeqSync v3 message has no signer public key")
@@ -347,6 +358,7 @@ func (n *Node) verifySeqSyncMsg(remotePeer peer.ID, msg SeqSyncMsg) error {
 			return fmt.Errorf("SeqSync signer %s does not match logical peer %s", signerID, remotePeer)
 		}
 		input = seqSyncMsgSigInputV3(msg)
+		signature = msg.MsgSigV3
 	} else {
 		if msg.HandshakeVer != seqSyncAuthVersion2 {
 			return fmt.Errorf("unsupported signed SeqSync message version %d", msg.HandshakeVer)
@@ -359,14 +371,24 @@ func (n *Node) verifySeqSyncMsg(remotePeer peer.ID, msg SeqSyncMsg) error {
 			return fmt.Errorf("no public key for peer %s in peerstore", remotePeer.ShortString())
 		}
 		input = seqSyncMsgSigInput(msg)
+		signature = msg.MsgSig
 	}
 
-	ok, err := pub.Verify(input, msg.MsgSig)
+	ok, err := pub.Verify(input, signature)
 	if err != nil {
 		return fmt.Errorf("verifying SeqSync message signature from %s: %w", remotePeer.ShortString(), err)
 	}
 	if !ok {
 		return fmt.Errorf("SeqSync message signature from %s does not verify", remotePeer.ShortString())
+	}
+	if msg.HandshakeVer >= seqSyncAuthVersion3 {
+		// Also verify the legacy v2 encoding carried in MsgSig. Older peers
+		// ignore MsgSigV3 and validate this field, so dual signing preserves
+		// staged interoperability without weakening the v3 decision above.
+		legacyOK, legacyErr := pub.Verify(seqSyncMsgSigInput(msg), msg.MsgSig)
+		if legacyErr != nil || !legacyOK {
+			return fmt.Errorf("legacy-compatible SeqSync signature from %s does not verify", remotePeer.ShortString())
+		}
 	}
 	return nil
 }

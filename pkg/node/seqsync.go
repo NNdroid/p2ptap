@@ -174,15 +174,13 @@ type SeqSyncMsg struct {
 	ObfPubSig       []byte `json:"opksig"`    // identity-key signature over ObfPub
 	ObfPubSignerPub []byte `json:"opksigner"` // the identity public key the signature is over
 
-	// MsgSig is an identity-key signature over the ENTIRE SeqSyncMsg (all fields
-	// except MsgSig itself), bound to the sender's identity. It closes the ack
-	// forgery/replay window: an attacker who captures a valid ack (with a valid
-	// ObfPubSig) can modify MySeq/ConnEpoch/Timestamp to manipulate the
-	// receiver's dedup window, because ObfPubSig only covers ObfPub. MsgSig
-	// covers everything, so any tampering is detected. V3 uses canonical
-	// length-delimited fields; v2 is retained only for permissive compatibility.
-	// Present when HandshakeVer >= 2.
+	// MsgSig is the legacy v2 identity signature over the complete message. It is
+	// retained alongside MsgSigV3 so v2 peers can verify a v3 sender's message.
 	MsgSig []byte `json:"msig,omitempty"`
+	// MsgSigV3 is the canonical v3 identity signature over every SeqSyncMsg field
+	// except the two signature fields themselves. Strict peers verify this field;
+	// the length-delimited encoding prevents adjacent-field boundary ambiguity.
+	MsgSigV3 []byte `json:"msig3,omitempty"`
 }
 
 // generateConnEpoch returns a fresh random 12-bit epoch for this node instance.

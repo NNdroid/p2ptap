@@ -355,9 +355,12 @@ func TestSeqSyncMsgV3SignVerifyWithoutECDH(t *testing.T) {
 	if err := n.signSeqSyncMsg(&msg); err != nil {
 		t.Fatalf("sign plaintext-mode SeqSync message: %v", err)
 	}
-	if msg.HandshakeVer != seqSyncAuthVersion3 || len(msg.MsgSig) == 0 || len(msg.ObfPubSignerPub) == 0 {
-		t.Fatalf("plaintext-mode message not fully signed: version=%d sig=%d signer=%d",
-			msg.HandshakeVer, len(msg.MsgSig), len(msg.ObfPubSignerPub))
+	if msg.HandshakeVer != seqSyncAuthVersion3 || len(msg.MsgSig) == 0 || len(msg.MsgSigV3) == 0 || len(msg.ObfPubSignerPub) == 0 {
+		t.Fatalf("plaintext-mode message not fully signed: version=%d legacy_sig=%d v3_sig=%d signer=%d",
+			msg.HandshakeVer, len(msg.MsgSig), len(msg.MsgSigV3), len(msg.ObfPubSignerPub))
+	}
+	if ok, err := h.Peerstore().PubKey(h.ID()).Verify(seqSyncMsgSigInput(msg), msg.MsgSig); err != nil || !ok {
+		t.Fatalf("v3 message must also carry a valid legacy v2 signature, ok=%v err=%v", ok, err)
 	}
 	if !n.requireSeqSyncMsgAuth(h.ID(), msg) {
 		t.Fatal("strict mode must require the full message signature")
