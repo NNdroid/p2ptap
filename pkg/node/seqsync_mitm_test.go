@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 
 	"p2ptap/pkg/obfuscate"
@@ -145,10 +146,30 @@ func TestSeqSyncAcceptsLegitimatelySignedKeyExchange(t *testing.T) {
 			ObfEnabled:      true,
 			ObfAlgos:        []byte{obfuscate.ObfAlgoChaCha20},
 			ObfPub:          hPub,
-			HandshakeVer:    seqSyncAuthVersion,
+			HandshakeVer:    seqSyncAuthVersion3,
 			ObfPubSig:       sig,
 			ObfPubSignerPub: signerPub,
 		}
+		// Strict mode authenticates the complete control message, not only the
+		// offered ECDH key. Generate both canonical v3 and legacy-compatible v2
+		// signatures exactly as a production node does.
+		identityPriv := hHost.Peerstore().PrivKey(hHost.ID())
+		if _, err := crypto.MarshalPublicKey(identityPriv.GetPublic()); err != nil {
+			t.Errorf("marshal responder identity key: %v", err)
+			return
+		}
+		legacySig, err := identityPriv.Sign(seqSyncMsgSigInput(ack))
+		if err != nil {
+			t.Errorf("sign legacy-compatible SeqSync message: %v", err)
+			return
+		}
+		canonicalSig, err := identityPriv.Sign(seqSyncMsgSigInputV3(ack))
+		if err != nil {
+			t.Errorf("sign canonical SeqSync message: %v", err)
+			return
+		}
+		ack.MsgSig = legacySig
+		ack.MsgSigV3 = canonicalSig
 		if err := writeSeqSyncMsg(s, ack); err != nil {
 			return
 		}
