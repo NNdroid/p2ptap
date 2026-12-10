@@ -39,12 +39,12 @@ const relayCtrlHeaderReadDeadline = 30 * time.Second
 // anti-spoof gate below the header read still applies to every admitted stream).
 const relayCtrlInflightMax = 64
 
-// relayTunnelIdleTimeout is the per-direction idle bound on a transit tunnel's
-// byte copy. A half-open peer (accepts the tunnel but never sends, never closes)
-// would otherwise pin the two streams and two goroutines forever — and, once
+// relayTunnelIdleTimeout is the shared idle bound on a transit tunnel. A
+// half-open peer (accepts the tunnel but never sends, never closes) would
+// otherwise pin the two streams and two goroutines forever — and, once
 // relayCtrlInflightMax such tunnels accumulate, every new tunnel is refused.
-// Copying with a refreshed read deadline recovers the slot after the idle bound
-// without killing a genuinely active tunnel, whose reads keep resetting it.
+// Activity in either direction keeps the tunnel alive; only a tunnel with no
+// successfully forwarded bytes in either direction is reaped.
 const relayTunnelIdleTimeout = 5 * time.Minute
 
 // RelayCtrlHeader is the self-delimiting (length-prefixed) header carried on
