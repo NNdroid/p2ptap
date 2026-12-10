@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p"
-	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 
 	"p2ptap/pkg/obfuscate"
@@ -154,10 +153,6 @@ func TestSeqSyncAcceptsLegitimatelySignedKeyExchange(t *testing.T) {
 		// offered ECDH key. Generate both canonical v3 and legacy-compatible v2
 		// signatures exactly as a production node does.
 		identityPriv := hHost.Peerstore().PrivKey(hHost.ID())
-		if _, err := crypto.MarshalPublicKey(identityPriv.GetPublic()); err != nil {
-			t.Errorf("marshal responder identity key: %v", err)
-			return
-		}
 		legacySig, err := identityPriv.Sign(seqSyncMsgSigInput(ack))
 		if err != nil {
 			t.Errorf("sign legacy-compatible SeqSync message: %v", err)
