@@ -1100,7 +1100,7 @@
                 <div class="config-row ext159">
                     <div>
                         <div class="config-row-label ext160" data-i18n="obfs_auth_key_lbl">🔐 Require Authenticated Key Exchange</div>
-                        <div class="config-row-desc" data-i18n="obfs_auth_key_desc">Require every peer's ECDH key to be signed by its own identity key, so a transit relay cannot substitute its own key and sit in the middle of the encrypted link. Key signing is always on; this only requires it from peers that do not advertise support. Enable only after every peer is upgraded — legacy peers cannot sign and would lose encrypted connectivity.</div>
+                        <div class="config-row-desc" data-i18n="obfs_auth_key_desc">Require every non-boot peer to sign the complete SeqSync control message with its identity key. This prevents a transit relay from stripping ECDH fields or altering sequence/epoch state to downgrade a protected link. Strict mode requires the canonical v3 signature from all mesh peers; legacy peers will be refused. Disable only for a staged rollout with older peers, which permits active relay downgrade.</div>
                     </div>
                     <div class="ext157">
                         <input type="checkbox" id="cfgRequireAuthKeyExchange" class="p2p-switch ext158">

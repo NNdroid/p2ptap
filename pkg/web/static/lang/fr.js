@@ -668,7 +668,7 @@ window.p2ptapLocales["fr"] = {
   obfs_strict_key_lbl: "Négociation stricte des clés (PFS)",
   obfs_strict_key_desc: "Interdit le repli sur la clé de nœud de longue durée. Chaque paire de pairs doit dériver sa propre cipher à partir d'une clé ECDH éphémère à usage unique ; sinon ce pair reste en texte clair. Renforce l'isolation des clés par paire.",
   obfs_auth_key_lbl: "Exiger un échange de clés authentifié",
-  obfs_auth_key_desc: "Exige que la clé ECDH de chaque pair soit signée par sa propre clé d'identité, afin qu'un relais de transit ne puisse pas substituer sa propre clé et s'interposer dans la liaison chiffrée. La signature des clés est toujours activée ; cette option ne l'exige qu'auprès des pairs qui ne signalent pas de prise en charge. À n'activer qu'après la mise à jour de tous les pairs — les anciens pairs ne peuvent pas signer et perdraient la connectivité chiffrée.",
+  obfs_auth_key_desc: "Exige que chaque pair non-boot signe le message de contrôle SeqSync complet avec sa clé d'identité. Cela empêche un relais de supprimer les champs ECDH ou de modifier les séquences/époques pour rétrograder le lien. Le mode strict exige la signature canonique v3 de tous les pairs du maillage ; les anciennes versions sont refusées. Désactivez cette option uniquement pour une migration progressive : le mode permissif autorise les rétrogradations par relais.",
   packet_rate_title: "📊 Distribution du taux de paquets (Tx / Rx)",
   pcap_layer_frame: "Trame",
   pcap_layer_tree: "Analyse de protocole",
