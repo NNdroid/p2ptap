@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -137,3 +138,62 @@ func TestHasBootRelayUplinkFalseForDeadConn(t *testing.T) {
 		t.Fatal("a nil-context stub conn must still be reported as an uplink")
 	}
 }
+
+
+func TestBootRelaySubmitRacesWriterShutdown(t *testing.T) {
+	boot := peer.ID("submit-shutdown-race-boot")
+	n := newTestBootRelayNode()
+	ctx, cancel := context.WithCancel(context.Background())
+	rc := &bootRelayConn{
+		boot:    boot,
+		ctx:     ctx,
+		cancel:  cancel,
+		stream:  &failingWriteStream{writeErr: errors.New("uplink write failed")},
+		writeCh: make(chan bootRelayJob, 64),
+	}
+	n.bootRelayRegister(boot, rc)
+
+	const submitters = 64
+	var failed atomic.Int32
+	var sent atomic.Int32
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	go func() {
+		n.bootRelayWriteLoop(rc)
+		close(done)
+	}()
+
+	for i := 0; i < submitters; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			n.bootRelaySubmit(boot, []byte{byte(i)}, func() {
+				sent.Add(1)
+			}, func() {
+				failed.Add(1)
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("writer did not stop after the failing uplink write")
+	}
+
+	if got := failed.Load(); got != submitters {
+		t.Fatalf("onFail calls = %d, want exactly %d", got, submitters)
+	}
+	if got := sent.Load(); got != 0 {
+		t.Fatalf("onSent calls = %d, want 0 for a failing stream", got)
+	}
+	if got := len(rc.writeCh); got != 0 {
+		t.Fatalf("queued jobs after writer shutdown = %d, want 0", got)
+	}
+	if n.hasBootRelayUplink(boot) {
+		t.Fatal("stopped writer must not remain registered as a usable uplink")
+	}
+}
+

@@ -63,6 +63,7 @@ type bootRelayConn struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	mu      sync.Mutex
+	stopped bool // guarded by mu; prevents admission after the writer starts draining
 	stream  network.Stream
 	writeCh chan bootRelayJob
 }
@@ -347,25 +348,23 @@ func (n *Node) bootRelaySubmit(boot peer.ID, env []byte, onSent, onFail func()) 
 		}
 		return false
 	}
+
+	// Serialize admission with the writer's terminal drain. Once stopped is
+	// set, no submitter can enqueue behind the final drain and strand a job.
+	rc.mu.Lock()
+	if rc.stopped || (rc.ctx != nil && rc.ctx.Err() != nil) {
+		rc.mu.Unlock()
+		if onFail != nil {
+			onFail()
+		}
+		return false
+	}
 	select {
 	case rc.writeCh <- bootRelayJob{data: env, onSent: onSent, onFail: onFail}:
-		// writeCh is buffered and never closed, so a successful send is not proof
-		// the job will be consumed. bootRelayWriteLoop drains once on
-		// rc.ctx.Done() and then exits, so a submit that races that exit enqueues
-		// into a channel nobody reads and returns success for a lost frame. Drain
-		// it — the channel hands each job out exactly once, so onFail fires at
-		// most once even if the writer is still draining — and report failure so
-		// the caller falls back.
-		//
-		// rc.ctx is compared to nil rather than read through a select case:
-		// a nil context interface panics on Done(), and unit tests register
-		// bare &bootRelayConn{boot: ...} stubs to exercise the dispatch paths.
-		if rc.ctx != nil && rc.ctx.Err() != nil {
-			n.bootRelayDrain(rc)
-			return false
-		}
+		rc.mu.Unlock()
 		return true
 	default:
+		rc.mu.Unlock()
 		if onFail != nil {
 			onFail()
 		}
@@ -379,9 +378,9 @@ func (n *Node) bootRelaySubmit(boot peer.ID, env []byte, onSent, onFail func()) 
 func (n *Node) bootRelayWriteLoop(rc *bootRelayConn) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
-	// Unregister on EVERY exit path, declared before stream.Close so the close
-	// (which wakes the downlink reader) runs first. A failed write drains,
-	// cancels rc and returns: without this bootRelayConns[boot] kept pointing
+	// Unregister on EVERY exit path. The stop/drain defer is registered last,
+	// so it closes admission and fails queued jobs before the stream is closed
+	// and the map entry is removed. A failed write cancels rc and returns: without this bootRelayConns[boot] kept pointing
 	// at a dead conn, so hasBootRelayUplink reported a live uplink for the
 	// whole re-open backoff and relayHopForTarget kept sending every frame for
 	// the target to this boot. The frames were not lost — bootRelaySubmit
@@ -392,11 +391,14 @@ func (n *Node) bootRelayWriteLoop(rc *bootRelayConn) {
 	// Close the stream on exit so the downlink reader wakes immediately
 	// instead of parking until its 60 s read deadline.
 	defer rc.stream.Close()
+	// Stop admission and drain under the same mutex used by bootRelaySubmit.
+	// This must run before unregister/stream close so no submit can land after
+	// the final drain and remain forever in the buffered queue.
+	defer n.bootRelayStopAndDrain(rc)
 
 	for {
 		select {
 		case <-rc.ctx.Done():
-			n.bootRelayDrain(rc)
 			return
 		case <-ticker.C:
 			// Send a periodic loopback heartbeat frame (finalDst == self)
@@ -407,7 +409,6 @@ func (n *Node) bootRelayWriteLoop(rc *bootRelayConn) {
 				_ = rc.stream.SetWriteDeadline(time.Now().Add(3 * time.Second))
 				if err := WriteFrame(rc.stream, hbFrame); err != nil {
 					log.Debug("[boot-relay] heartbeat to %s failed: %v, tearing down uplink", rc.boot.ShortString(), err)
-					n.bootRelayDrain(rc)
 					rc.cancel()
 					return
 				}
@@ -422,7 +423,6 @@ func (n *Node) bootRelayWriteLoop(rc *bootRelayConn) {
 				if job.onFail != nil {
 					job.onFail()
 				}
-				n.bootRelayDrain(rc)
 				rc.cancel()
 				return
 			}
@@ -438,14 +438,21 @@ func (n *Node) bootRelayWriteLoop(rc *bootRelayConn) {
 	}
 }
 
-func (n *Node) bootRelayDrain(rc *bootRelayConn) {
+func (n *Node) bootRelayStopAndDrain(rc *bootRelayConn) {
+	rc.mu.Lock()
+	rc.stopped = true
+	var pending []bootRelayJob
 	for {
 		select {
 		case job := <-rc.writeCh:
-			if job.onFail != nil {
-				job.onFail()
-			}
+			pending = append(pending, job)
 		default:
+			rc.mu.Unlock()
+			for _, job := range pending {
+				if job.onFail != nil {
+					job.onFail()
+				}
+			}
 			return
 		}
 	}
