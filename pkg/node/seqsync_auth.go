@@ -162,7 +162,7 @@ func (n *Node) verifyObfPubAuth(remotePeer peer.ID, msg SeqSyncMsg) error {
 // requireObfAuth reports whether a signature is MANDATORY for an ObfPub coming
 // from peer, given what peer has advertised in this message.
 func (n *Node) requireObfAuth(peer peer.ID, msg SeqSyncMsg) bool {
-	if n.config().Obfuscation.RequireAuthKeyExchange {
+	if cfg := n.config(); cfg != nil && cfg.Obfuscation.RequireAuthKeyExchange {
 		return true
 	}
 	if v, ok := n.obfAuthSticky.Load(peer); ok && v.(bool) {
@@ -315,7 +315,13 @@ func (n *Node) signSeqSyncMsg(m *SeqSyncMsg) error {
 // origin identity. V3 carries its signer public key and binds it to remotePeer;
 // v2 remains verifiable only in explicitly permissive compatibility mode.
 func (n *Node) verifySeqSyncMsg(remotePeer peer.ID, msg SeqSyncMsg) error {
-	if n != nil && n.config().Obfuscation.RequireAuthKeyExchange && msg.HandshakeVer < seqSyncAuthVersion3 {
+	strict := false
+	if n != nil {
+		if cfg := n.config(); cfg != nil {
+			strict = cfg.Obfuscation.RequireAuthKeyExchange
+		}
+	}
+	if strict && msg.HandshakeVer < seqSyncAuthVersion3 {
 		return fmt.Errorf("SeqSync message version %d is below the required canonical version %d", msg.HandshakeVer, seqSyncAuthVersion3)
 	}
 	if len(msg.MsgSig) == 0 {
