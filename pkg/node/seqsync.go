@@ -172,7 +172,7 @@ type SeqSyncMsg struct {
 	// any key or sequence state is committed.
 	HandshakeVer    uint32 `json:"hv"`        // >= 1 signs ObfPub; >= 2 legacy full-message signature; >= 3 canonical full-message signature
 	ObfPubSig       []byte `json:"opksig"`    // identity-key signature over ObfPub
-	ObfPubSignerPub []byte `json:"opksigner"` // identity key used for ObfPub and full-message signatures
+	ObfPubSignerPub []byte `json:"opksigner"` // the identity public key the signature is over
 
 	// MsgSig is an identity-key signature over the ENTIRE SeqSyncMsg (all fields
 	// except MsgSig itself), bound to the sender's identity. It closes the ack
@@ -514,9 +514,9 @@ func (n *Node) handleSeqSync(s network.Stream) {
 
 // authSeqSyncControl authenticates a control SeqSync message (ack / rekeyReq /
 // epochSync) that mutates per-peer state — the dedup anchor or the re-key round.
-// Strict mode requires a canonical v3 identity signature and a fresh timestamp.
-// Legacy v1/v2 messages are accepted only when RequireAuthKeyExchange is disabled
-// for an explicitly permissive staged rollout.
+// It mirrors the sync/request guard: a message advertising HandshakeVer >= 2
+// must carry a valid identity signature and a fresh timestamp, otherwise it is
+// rejected; legacy peers (no signature, lower version) are accepted for interop.
 func (n *Node) authSeqSyncControl(remotePeer peer.ID, msg SeqSyncMsg) bool {
 	if !n.requireSeqSyncMsgAuth(remotePeer, msg) {
 		return true
@@ -585,11 +585,12 @@ func (n *Node) buildEpochSyncMsg(p peer.ID) SeqSyncMsg {
 		ConnEpoch: epoch,
 		Timestamp: time.Now().UnixMilli(),
 	}
-	// Sign the message (sets HandshakeVer=3 + MsgSig) so the receiver can
+	// Sign the message (sets HandshakeVer=2 + MsgSig) so the receiver can
 	// authenticate it BEFORE re-anchoring the dedup window — an unsigned
 	// epochSync would leave the receiver accepting a window reset from any
-	// peer that can open a stream. Strict mode requires this canonical
-	// signature; legacy messages are accepted only in permissive mode.
+	// peer that can open a stream. The receiver only demands the signature
+	// when HandshakeVer>=2, so a legacy peer's unsigned epochSync is still
+	// accepted for interop.
 	if err := n.signSeqSyncMsg(&m); err != nil {
 		log.Warn("SeqSync: cannot sign epochSync for %s: %v", p.String(), err)
 	}

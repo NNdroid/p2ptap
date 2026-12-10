@@ -383,7 +383,7 @@ func (n *Node) requireSeqSyncMsgAuth(p peer.ID, msg SeqSyncMsg) bool {
 		!msg.ObfEnabled && len(msg.ObfPub) == 0 {
 		return false
 	}
-	if n.config().Obfuscation.RequireAuthKeyExchange {
+	if cfg := n.config(); cfg != nil && cfg.Obfuscation.RequireAuthKeyExchange {
 		return true
 	}
 	return msg.HandshakeVer >= seqSyncAuthVersion2
