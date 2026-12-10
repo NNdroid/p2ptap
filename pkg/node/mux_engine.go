@@ -61,6 +61,12 @@ type muxEngine struct {
 
 	// Data frames are processed synchronously by each stream reader to
 	// preserve wire order. Independent streams run concurrently.
+	//
+	// dataStreamMu serializes inbound data-stream admission with shutdown.
+	// Once dataStreamsClosed is set, no further WaitGroup.Add is possible.
+	dataStreamMu     sync.Mutex
+	dataStreamsClosed bool
+	dataStreamWG     sync.WaitGroup
 }
 
 // muxInflightStreamsMax caps concurrent inbound mux streams per node. Well
@@ -661,9 +667,40 @@ func (e *muxEngine) DropConnStreams(target peer.ID, deadConn network.Conn) bool 
 	return true
 }
 
+// admitDataStream reserves one data-stream lifecycle slot. The admission
+// mutex makes WaitGroup.Add mutually exclusive with stopDataStreams.
+func (e *muxEngine) admitDataStream() bool {
+	e.dataStreamMu.Lock()
+	defer e.dataStreamMu.Unlock()
+	if e.dataStreamsClosed {
+		return false
+	}
+	e.dataStreamWG.Add(1)
+	return true
+}
+
+// stopDataStreams permanently closes inbound data-stream admission. Call it
+// immediately after cancelling the node context, before shutdown waits begin.
+func (e *muxEngine) stopDataStreams() {
+	e.dataStreamMu.Lock()
+	e.dataStreamsClosed = true
+	e.dataStreamMu.Unlock()
+}
+
+// waitDataStreams waits for every data stream admitted before stopDataStreams.
+func (e *muxEngine) waitDataStreams() {
+	e.dataStreamWG.Wait()
+}
+
 // handleDataStream is the stream handler for /p2ptap/data/1.0.0.
 // It reads data mux frames and dispatches them by kind.
 func (e *muxEngine) handleDataStream(s network.Stream) {
+	if !e.admitDataStream() {
+		_ = s.Reset()
+		_ = s.Close()
+		return
+	}
+	defer e.dataStreamWG.Done()
 	defer s.Close()
 	from := s.Conn().RemotePeer()
 	if e.inflightStreams.Add(1) > muxInflightStreamsMax {
