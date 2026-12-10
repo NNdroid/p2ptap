@@ -1439,3 +1439,45 @@ func TestMuxEngineRejectsStreamsAfterInvalidateAll(t *testing.T) {
 		t.Fatal("mux engine attempted to open or return a stream after shutdown")
 	}
 }
+
+
+type resetCloseTrackingNetStream struct {
+	*netStream
+	reset  bool
+	closed bool
+}
+
+func (s *resetCloseTrackingNetStream) Reset() error {
+	s.reset = true
+	return nil
+}
+
+func (s *resetCloseTrackingNetStream) Close() error {
+	s.closed = true
+	return s.netStream.Close()
+}
+
+// TestMuxEngineRejectsDataStreamsAboveInflightCap verifies the data protocol
+// enforces the same inbound stream cap and releases no slot on rejection.
+func TestMuxEngineRejectsDataStreamsAboveInflightCap(t *testing.T) {
+	pipeA, pipeB := net.Pipe()
+	defer pipeB.Close()
+
+	s := &resetCloseTrackingNetStream{
+		netStream: &netStream{conn: pipeA, id: "over-cap-data-peer", protoID: mux.DataProtocolID},
+	}
+	eng := newMuxEngine(&Node{})
+	eng.inflightStreams.Store(muxInflightStreamsMax)
+
+	eng.handleDataStream(s)
+
+	if !s.reset {
+		t.Fatal("over-cap data stream was not reset")
+	}
+	if !s.closed {
+		t.Fatal("over-cap data stream was not closed")
+	}
+	if got := eng.inflightStreams.Load(); got != muxInflightStreamsMax {
+		t.Fatalf("inflight streams = %d, want %d", got, muxInflightStreamsMax)
+	}
+}
