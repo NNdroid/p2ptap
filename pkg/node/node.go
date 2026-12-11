@@ -129,14 +129,14 @@ type Node struct {
 	// a stream flood from pinning a 65 KiB buffer + goroutine per stream without
 	// bound; the NullResourceManager must stay for the TAP path, so the cap has
 	// to live here, per peer.
-	streamGateData  *streamGate
-	streamGateRelay *streamGate
-	streamGateEcho  *streamGate
-	streamGateLSA   *streamGate
-	streamGateMeta  *streamGate
-	streamGateRelayCtrl *streamGate
-	streamGateTapProbeAck *streamGate
-	streamGateWebRTCSignal *streamGate
+	streamGateData          *streamGate
+	streamGateRelay         *streamGate
+	streamGateEcho          *streamGate
+	streamGateLSA           *streamGate
+	streamGateMeta          *streamGate
+	streamGateRelayCtrl     *streamGate
+	streamGateTapProbeAck   *streamGate
+	streamGateWebRTCSignal  *streamGate
 	// peerLocalEpochs holds the PER-PEER anti-replay epoch this node stamps into
 	// the SeqID of every frame it sends to each remote peer. Unlike the old
 	// single node-wide conn epoch, rotating the epoch for ONE reconnecting peer
@@ -2194,9 +2194,9 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		streamGateRelay:      newStreamGate(maxStreamsPerPeerRelay),
 		streamGateEcho:       newStreamGate(maxStreamsPerPeerEcho),
 		streamGateLSA:        newStreamGate(maxStreamsPerPeerLSA),
-		streamGateMeta:       newStreamGate(maxStreamsPerPeerMeta),
-		streamGateRelayCtrl:  newStreamGate(maxStreamsPerPeerRelayCtrl),
-		streamGateTapProbeAck: newStreamGate(maxStreamsPerPeerTapProbeAck),
+		streamGateMeta:         newStreamGate(maxStreamsPerPeerMeta),
+		streamGateRelayCtrl:    newStreamGate(maxStreamsPerPeerRelayCtrl),
+		streamGateTapProbeAck:  newStreamGate(maxStreamsPerPeerTapProbeAck),
 		streamGateWebRTCSignal: newStreamGate(maxStreamsPerPeerWebRTCSignal),
 		relayDiag:            new(RelayDiag),
 		perPeerObf:           *newPeerObfTable(),
