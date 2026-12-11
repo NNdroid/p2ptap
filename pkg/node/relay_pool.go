@@ -158,15 +158,15 @@ const relayPoolReapInterval = 30 * time.Second
 // relayStreamPool manages persistent relay streams per relay hop.
 // One background write goroutine per active relay peer.
 type relayStreamPool struct {
-	mu          sync.Mutex
-	conns       map[peer.ID]*relayConn
-	host        host.Host
-	ctx         context.Context
-	cancel      context.CancelFunc
-	node        *Node // back-reference for overlay-relay-hop circuit breaking
+	mu           sync.Mutex
+	conns        map[peer.ID]*relayConn
+	host         host.Host
+	ctx          context.Context
+	cancel       context.CancelFunc
+	node         *Node // back-reference for overlay-relay-hop circuit breaking
 	wg           sync.WaitGroup
 	admissionWG  sync.WaitGroup // Add is serialized with closed under mu
-	closed       bool // guarded by mu; prevents new relay conns once shutdown begins
+	closed       bool           // guarded by mu; prevents new relay conns once shutdown begins
 	shutdownOnce sync.Once
 
 	// candidateSince records, per hop, the first time the pool's reaper observed
