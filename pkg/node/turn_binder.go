@@ -116,44 +116,22 @@ func (s *nodeTURNState) withClients(fn func(map[string]*turn.Client)) {
 	fn(clients)
 }
 
-// interruptClientConns applies an immediate deadline to TURN control sockets
-// without closing them. This interrupts pending Pion transactions while keeping
-// the sockets usable for RelayConn.Close allocation deallocation afterwards.
-func (s *nodeTURNState) interruptClientConns() {
+// interruptClientTransactions aborts pending Pion STUN/TURN transactions
+// without closing the control PacketConn. Client.Close drains its transaction
+// map and unblocks PerformTransaction waiters; unlike a PacketConn deadline,
+// it leaves Client.Listen running and permits RelayConn.Close to send the
+// allocation deallocation request afterwards.
+func (s *nodeTURNState) interruptClientTransactions() {
 	if s == nil {
 		return
 	}
-	s.mu.RLock()
-	conns := make([]net.PacketConn, 0, len(s.clientConns))
-	for _, conn := range s.clientConns {
-		if conn != nil {
-			conns = append(conns, conn)
+	s.withClients(func(clients map[string]*turn.Client) {
+		for _, client := range clients {
+			if client != nil {
+				client.Close()
+			}
 		}
-	}
-	s.mu.RUnlock()
-	for _, conn := range conns {
-		_ = conn.SetDeadline(time.Now())
-	}
-}
-
-// restoreClientConnDeadlines clears interruption deadlines after all permission
-// workers have returned, so the normal TURN allocation teardown can still send
-// Refresh(LIFETIME=0) using each live control socket.
-func (s *nodeTURNState) restoreClientConnDeadlines() {
-	if s == nil {
-		return
-	}
-	s.mu.RLock()
-	conns := make([]net.PacketConn, 0, len(s.clientConns))
-	for _, conn := range s.clientConns {
-		if conn != nil {
-			conns = append(conns, conn)
-		}
-	}
-	s.mu.RUnlock()
-	for _, conn := range conns {
-		_ = conn.SetDeadline(time.Time{})
-	}
+	})
 }
 
 func (s *nodeTURNState) hasAllocation(serverURL string) bool {
@@ -1320,17 +1298,13 @@ func (n *Node) refreshTURNPermissions(ctx context.Context) bool {
 	// control sockets interrupts pending transactions on node cancellation.
 	interruptDone := make(chan struct{})
 	stopInterrupt := context.AfterFunc(ctx, func() {
-		n.turnState.interruptClientConns()
+		n.turnState.interruptClientTransactions()
 		close(interruptDone)
 	})
 	defer func() {
 		if !stopInterrupt() {
 			<-interruptDone
 		}
-		// The CreatePermission workers have all returned before this defer runs.
-		// Clear their interruption deadlines before closeTURNResources attempts
-		// TURN allocation deallocation on these same control sockets.
-		n.turnState.restoreClientConnDeadlines()
 	}()
 	if ctx.Err() != nil {
 		return false
