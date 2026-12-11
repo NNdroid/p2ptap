@@ -136,6 +136,7 @@ type Node struct {
 	streamGateMeta  *streamGate
 	streamGateRelayCtrl *streamGate
 	streamGateTapProbeAck *streamGate
+	streamGateWebRTCSignal *streamGate
 	// peerLocalEpochs holds the PER-PEER anti-replay epoch this node stamps into
 	// the SeqID of every frame it sends to each remote peer. Unlike the old
 	// single node-wide conn epoch, rotating the epoch for ONE reconnecting peer
@@ -2196,6 +2197,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		streamGateMeta:       newStreamGate(maxStreamsPerPeerMeta),
 		streamGateRelayCtrl:  newStreamGate(maxStreamsPerPeerRelayCtrl),
 		streamGateTapProbeAck: newStreamGate(maxStreamsPerPeerTapProbeAck),
+		streamGateWebRTCSignal: newStreamGate(maxStreamsPerPeerWebRTCSignal),
 		relayDiag:            new(RelayDiag),
 		perPeerObf:           *newPeerObfTable(),
 		Dispatcher:           dispatcher,
@@ -2680,7 +2682,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// (higher peer.ID) opens a /p2ptap/webrtc-signal/1.0.0 stream here carrying
 	// a real SDP offer; we answer with a full-ICE answer and register the
 	// resulting data channel as a direct data path.
-	h.SetStreamHandler(WebRTCSignalProtocolID, node.handleWebRTCSignal)
+	h.SetStreamHandler(WebRTCSignalProtocolID, node.gateStream(node.streamGateWebRTCSignal, node.handleWebRTCSignal))
 	log.Debug("Stream handler registered for WebRTC signal protocol: %s", WebRTCSignalProtocolID)
 
 	node.registerSeqSyncHandler()
