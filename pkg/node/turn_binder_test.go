@@ -131,6 +131,24 @@ func (c *turnStateTestPacketConn) SetDeadline(time.Time) error { return nil }
 func (c *turnStateTestPacketConn) SetReadDeadline(time.Time) error { return nil }
 func (c *turnStateTestPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
+func TestNodeTURNStateInterruptClientConns(t *testing.T) {
+	state := newNodeTURNState()
+	conn := &turnStateTestPacketConn{}
+	state.addClient("turn:relay.example:3478", nil, conn)
+
+	state.interruptClientConns()
+	if !conn.closed.Load() {
+		t.Fatal("interruptClientConns did not close the TURN control socket")
+	}
+	state.mu.RLock()
+	got := state.clientConns["turn:relay.example:3478"]
+	state.mu.RUnlock()
+	if got != conn {
+		t.Fatal("interruptClientConns unexpectedly changed TURN resource ownership")
+	}
+	state.closeAll()
+}
+
 func TestNodeTURNStateIsIsolated(t *testing.T) {
 	a, b := newNodeTURNState(), newNodeTURNState()
 
