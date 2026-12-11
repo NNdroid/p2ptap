@@ -4768,15 +4768,15 @@ func (n *Node) Close() error {
 		closeWithTimeout("web", teardownWebTimeout, n.WebSrv.Close)
 	}
 	// The relay pool owns persistent libp2p streams and its write loops may be
-	// inside Host.NewStream. Cancel and drain it while the Host is still usable;
-	// shutdown() also closes admission so a racing Submit cannot create a new
-	// relayConn after the pool snapshot has been taken.
-	closeWithTimeout("relay pool", teardownPoolsTimeout, func() error {
-		if n.relayPool != nil {
-			n.relayPool.shutdown()
-		}
-		return nil
-	})
+	// inside Host.NewStream. Cancel and fully drain it while the Host is still
+	// usable; shutdown closes admission and cancels all writers before waiting,
+	// so teardown latency is bounded by the slowest in-flight stream operation
+	// rather than the sum across peers. Do not put this behind closeWithTimeout:
+	// proceeding to Host.Close after a pool timeout would violate the pool's
+	// required lifecycle ordering and race its remaining Host operations.
+	if n.relayPool != nil {
+		n.relayPool.shutdown()
+	}
 	closeWithTimeout("host", teardownHostTimeout, n.Host.Close)
 
 	// The four control-stream pools are independent of each other, so tear them
