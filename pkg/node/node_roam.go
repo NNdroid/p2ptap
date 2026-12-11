@@ -22,14 +22,18 @@ var roamDebounce = 1500 * time.Millisecond
 // roamDebouncer fires fn at most once per roamDebounce window. Each trigger()
 // resets the window, so a storm of events coalesces into one call.
 type roamDebouncer struct {
-	mu     sync.Mutex
-	timer  *time.Timer
-	active bool
-	fn     func()
+	mu      sync.Mutex
+	cond    *sync.Cond
+	timer   *time.Timer
+	active  bool
+	running int
+	fn      func()
 }
 
 func newRoamDebouncer(fn func()) *roamDebouncer {
-	return &roamDebouncer{fn: fn}
+	d := &roamDebouncer{fn: fn}
+	d.cond = sync.NewCond(&d.mu)
+	return d
 }
 
 func (d *roamDebouncer) start() {
@@ -47,8 +51,31 @@ func (d *roamDebouncer) trigger() {
 	if d.timer != nil {
 		d.timer.Stop()
 	}
-	d.timer = time.AfterFunc(roamDebounce, d.fn)
+	d.timer = time.AfterFunc(roamDebounce, d.fire)
 	d.mu.Unlock()
+}
+
+// fire accounts for callbacks that have crossed the start boundary. stop()
+// disables future callbacks and waits for every callback already in progress,
+// so Node.Close cannot race reconcile() against Host.Close or WebSrv.Close.
+func (d *roamDebouncer) fire() {
+	d.mu.Lock()
+	if !d.active {
+		d.mu.Unlock()
+		return
+	}
+	d.running++
+	d.mu.Unlock()
+
+	defer func() {
+		d.mu.Lock()
+		d.running--
+		if d.running == 0 {
+			d.cond.Broadcast()
+		}
+		d.mu.Unlock()
+	}()
+	d.fn()
 }
 
 func (d *roamDebouncer) stop() {
@@ -57,6 +84,9 @@ func (d *roamDebouncer) stop() {
 	if d.timer != nil {
 		d.timer.Stop()
 		d.timer = nil
+	}
+	for d.running > 0 {
+		d.cond.Wait()
 	}
 	d.mu.Unlock()
 }
