@@ -116,6 +116,46 @@ func (s *nodeTURNState) withClients(fn func(map[string]*turn.Client)) {
 	fn(clients)
 }
 
+// interruptClientConns applies an immediate deadline to TURN control sockets
+// without closing them. This interrupts pending Pion transactions while keeping
+// the sockets usable for RelayConn.Close allocation deallocation afterwards.
+func (s *nodeTURNState) interruptClientConns() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	conns := make([]net.PacketConn, 0, len(s.clientConns))
+	for _, conn := range s.clientConns {
+		if conn != nil {
+			conns = append(conns, conn)
+		}
+	}
+	s.mu.RUnlock()
+	for _, conn := range conns {
+		_ = conn.SetDeadline(time.Now())
+	}
+}
+
+// restoreClientConnDeadlines clears interruption deadlines after all permission
+// workers have returned, so the normal TURN allocation teardown can still send
+// Refresh(LIFETIME=0) using each live control socket.
+func (s *nodeTURNState) restoreClientConnDeadlines() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	conns := make([]net.PacketConn, 0, len(s.clientConns))
+	for _, conn := range s.clientConns {
+		if conn != nil {
+			conns = append(conns, conn)
+		}
+	}
+	s.mu.RUnlock()
+	for _, conn := range conns {
+		_ = conn.SetDeadline(time.Time{})
+	}
+}
+
 func (s *nodeTURNState) hasAllocation(serverURL string) bool {
 	if s == nil {
 		return false
@@ -662,7 +702,13 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-permTicker.C:
-				if n.refreshTURNPermissions() {
+				if ctx.Err() != nil {
+					return
+				}
+				if n.refreshTURNPermissions(ctx) {
+					if ctx.Err() != nil {
+						return
+					}
 					// A sustained permission-refresh failure retires only the
 					// affected server allocation; immediately recreate that one.
 					bind()
@@ -697,6 +743,9 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 // allocation in the same cycle, but a second failure is left for the periodic
 // recovery ticker instead of recursively allocating forever.
 func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	servers := n.config().TurnServers
 	if len(servers) == 0 {
 		// Hot reload may remove TURN configuration after a previous
@@ -775,6 +824,11 @@ func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool
 	}
 
 	wg.Wait()
+	// A successful allocation may race node cancellation. Do not register
+	// listeners or reconcile stale addresses on a Host entering shutdown.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	elapsed := time.Since(startTime)
 	log.Debug("TURN bind cycle completed in %v: %d success, %d failure(s)", elapsed, successes, failures)
@@ -786,6 +840,9 @@ func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool
 		newAddrs := make([]multiaddr.Multiaddr, 0, len(discovered)+len(oldAddrs))
 		newSet := make(map[string]bool, len(discovered)+len(oldAddrs))
 		for _, ma := range discovered {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			// allocateTURNRelay closes an old listener first when the same
 			// relay endpoint is reallocated onto a replacement PacketConn.
 			if err := n.Host.Network().Listen(ma); err != nil {
@@ -837,7 +894,7 @@ func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool
 		n.turnState.setRelayAddrs(newAddrs)
 		// Authorize already-discovered peers immediately after publishing the
 		// relay addresses. The first periodic refresh is otherwise 60s away.
-		if n.refreshTURNPermissions() {
+		if n.refreshTURNPermissions(ctx) {
 			// Refresh failures may have retired an existing allocation. Allow
 			// one immediate replacement, then defer further recovery to the
 			// periodic ticker to avoid an unbounded recursive allocation loop.
@@ -1255,7 +1312,29 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 }
 
 // refreshTURNPermissions creates TURN permissions for known peer addresses.
-func (n *Node) refreshTURNPermissions() bool {
+func (n *Node) refreshTURNPermissions(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Pion's CreatePermission API has no context parameter. Closing its
+	// control sockets interrupts pending transactions on node cancellation.
+	interruptDone := make(chan struct{})
+	stopInterrupt := context.AfterFunc(ctx, func() {
+		n.turnState.interruptClientConns()
+		close(interruptDone)
+	})
+	defer func() {
+		if !stopInterrupt() {
+			<-interruptDone
+		}
+		// The CreatePermission workers have all returned before this defer runs.
+		// Clear their interruption deadlines before closeTURNResources attempts
+		// TURN allocation deallocation on these same control sockets.
+		n.turnState.restoreClientConnDeadlines()
+	}()
+	if ctx.Err() != nil {
+		return false
+	}
 	addrs := n.collectPeerAddresses()
 	if len(addrs) == 0 {
 		log.Debug("TURN permissions: no peer addresses to authorize")
@@ -1293,8 +1372,14 @@ func (n *Node) refreshTURNPermissions() bool {
 		wg.Wait()
 	})
 
+	if ctx.Err() != nil {
+		return false
+	}
 	rebind := false
 	for _, result := range results {
+		if ctx.Err() != nil {
+			return false
+		}
 		if n.turnState.recordClientRefresh(result.serverURL, result.err) {
 			log.Warn("TURN server %s failed three consecutive permission refreshes; retiring its allocation", result.serverURL)
 			n.retireTURNServer(result.serverURL)
