@@ -116,9 +116,9 @@ func (s *nodeTURNState) withClients(fn func(map[string]*turn.Client)) {
 	fn(clients)
 }
 
-// interruptClientConns closes control sockets without waiting for the resource
-// write lock. It interrupts Pion requests during binder cancellation; closeAll
-// performs the normal ownership teardown after those requests have returned.
+// interruptClientConns applies an immediate deadline to TURN control sockets
+// without closing them. This interrupts pending Pion transactions while keeping
+// the sockets usable for RelayConn.Close allocation deallocation afterwards.
 func (s *nodeTURNState) interruptClientConns() {
 	if s == nil {
 		return
@@ -132,7 +132,27 @@ func (s *nodeTURNState) interruptClientConns() {
 	}
 	s.mu.RUnlock()
 	for _, conn := range conns {
-		_ = conn.Close()
+		_ = conn.SetDeadline(time.Now())
+	}
+}
+
+// restoreClientConnDeadlines clears interruption deadlines after all permission
+// workers have returned, so the normal TURN allocation teardown can still send
+// Refresh(LIFETIME=0) using each live control socket.
+func (s *nodeTURNState) restoreClientConnDeadlines() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	conns := make([]net.PacketConn, 0, len(s.clientConns))
+	for _, conn := range s.clientConns {
+		if conn != nil {
+			conns = append(conns, conn)
+		}
+	}
+	s.mu.RUnlock()
+	for _, conn := range conns {
+		_ = conn.SetDeadline(time.Time{})
 	}
 }
 
@@ -1307,6 +1327,10 @@ func (n *Node) refreshTURNPermissions(ctx context.Context) bool {
 		if !stopInterrupt() {
 			<-interruptDone
 		}
+		// The CreatePermission workers have all returned before this defer runs.
+		// Clear their interruption deadlines before closeTURNResources attempts
+		// TURN allocation deallocation on these same control sockets.
+		n.turnState.restoreClientConnDeadlines()
 	}()
 	if ctx.Err() != nil {
 		return false
