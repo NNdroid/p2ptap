@@ -158,13 +158,15 @@ const relayPoolReapInterval = 30 * time.Second
 // relayStreamPool manages persistent relay streams per relay hop.
 // One background write goroutine per active relay peer.
 type relayStreamPool struct {
-	mu     sync.Mutex
-	conns  map[peer.ID]*relayConn
-	host   host.Host
-	ctx    context.Context
-	cancel context.CancelFunc
-	node   *Node // back-reference for overlay-relay-hop circuit breaking
-	wg     sync.WaitGroup
+	mu          sync.Mutex
+	conns       map[peer.ID]*relayConn
+	host        host.Host
+	ctx         context.Context
+	cancel      context.CancelFunc
+	node        *Node // back-reference for overlay-relay-hop circuit breaking
+	wg          sync.WaitGroup
+	closed      bool // guarded by mu; prevents new relay conns once shutdown begins
+	shutdownOnce sync.Once
 
 	// candidateSince records, per hop, the first time the pool's reaper observed
 	// the hop's conn in the "orphaned" (disconnected) state. A conn whose
@@ -451,17 +453,29 @@ func (rc *relayConn) throttledDropWarn(hop peer.ID) {
 // instead serve VPN relay through /p2ptap/boot-relay/1.0.0. Probing them here
 // would only burn NewStream attempts and emit a misleading WARN.
 func (p *relayStreamPool) getOrCreate(hop peer.ID) *relayConn {
+	// Fast reject after shutdown before consulting the Host peerstore. Recheck
+	// under the creation lock below because shutdown may start while the
+	// boot-peer capability check is in progress.
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return nil
+	}
 	if isP2ptapBootPeer(p.host, p.node, hop) {
 		bootSkippedLogOnce(hop)
 		return nil
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil
+	}
 	rc, ok := p.conns[hop]
 	if !ok {
 		rc = p.startRelayConn(hop)
 		p.conns[hop] = rc
 	}
-	p.mu.Unlock()
 	return rc
 }
 
@@ -500,24 +514,36 @@ func (p *relayStreamPool) startRelayConn(hop peer.ID) *relayConn {
 // shutdown stops the idle reaper and all relay connections. Must be called
 // before the host closes.
 func (p *relayStreamPool) shutdown() {
-	// Stop the reaper first so it cannot race a conn teardown while we drain.
-	p.cancel()
-	p.wg.Wait()
+	p.shutdownOnce.Do(func() {
+		// Close admission under the same mutex used by getOrCreate before
+		// cancelling workers or taking the conn snapshot. A Submit racing this
+		// point either publishes its conn before the snapshot or is rejected;
+		// no writeLoop can be orphaned after shutdown has drained the map.
+		p.mu.Lock()
+		p.closed = true
+		p.mu.Unlock()
 
-	p.mu.Lock()
-	dead := make([]*relayConn, 0, len(p.conns))
-	for _, rc := range p.conns {
-		dead = append(dead, rc)
-	}
-	p.conns = make(map[peer.ID]*relayConn)
-	p.mu.Unlock()
+		// Stop the reaper first so it cannot race a conn teardown while we drain.
+		if p.cancel != nil {
+			p.cancel()
+		}
+		p.wg.Wait()
 
-	// Teardown OUTSIDE the lock: teardownConn drains queued jobs, and their
-	// onFail callbacks may call back into Submit (getOrCreate takes p.mu), so
-	// draining under the lock would deadlock.
-	for _, rc := range dead {
-		p.teardownConn(rc)
-	}
+		p.mu.Lock()
+		dead := make([]*relayConn, 0, len(p.conns))
+		for _, rc := range p.conns {
+			dead = append(dead, rc)
+		}
+		p.conns = make(map[peer.ID]*relayConn)
+		p.mu.Unlock()
+
+		// Teardown OUTSIDE the lock: teardownConn drains queued jobs, and their
+		// onFail callbacks may call back into Submit (getOrCreate takes p.mu), so
+		// draining under the lock would deadlock.
+		for _, rc := range dead {
+			p.teardownConn(rc)
+		}
+	})
 }
 
 // closeStream closes the current stream (if any) under the lock.
