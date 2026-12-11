@@ -164,8 +164,9 @@ type relayStreamPool struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	node        *Node // back-reference for overlay-relay-hop circuit breaking
-	wg          sync.WaitGroup
-	closed      bool // guarded by mu; prevents new relay conns once shutdown begins
+	wg           sync.WaitGroup
+	admissionWG  sync.WaitGroup // Add is serialized with closed under mu
+	closed       bool // guarded by mu; prevents new relay conns once shutdown begins
 	shutdownOnce sync.Once
 
 	// candidateSince records, per hop, the first time the pool's reaper observed
@@ -453,15 +454,18 @@ func (rc *relayConn) throttledDropWarn(hop peer.ID) {
 // instead serve VPN relay through /p2ptap/boot-relay/1.0.0. Probing them here
 // would only burn NewStream attempts and emit a misleading WARN.
 func (p *relayStreamPool) getOrCreate(hop peer.ID) *relayConn {
-	// Fast reject after shutdown before consulting the Host peerstore. Recheck
-	// under the creation lock below because shutdown may start while the
-	// boot-peer capability check is in progress.
+	// Admission and WaitGroup.Add share mu with shutdown's closed transition.
+	// This also keeps an in-flight Host.Peerstore lookup from overlapping
+	// Host.Close: shutdown waits for every admitted lookup before returning.
 	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
+	if p.closed {
+		p.mu.Unlock()
 		return nil
 	}
+	p.admissionWG.Add(1)
+	p.mu.Unlock()
+	defer p.admissionWG.Done()
+
 	if isP2ptapBootPeer(p.host, p.node, hop) {
 		bootSkippedLogOnce(hop)
 		return nil
@@ -522,6 +526,9 @@ func (p *relayStreamPool) shutdown() {
 		p.mu.Lock()
 		p.closed = true
 		p.mu.Unlock()
+		// No Add can happen after closed is set under mu. Drain lookups already
+		// admitted before touching the Host or snapshotting the connection map.
+		p.admissionWG.Wait()
 
 		// Stop the reaper first so it cannot race a conn teardown while we drain.
 		if p.cancel != nil {
