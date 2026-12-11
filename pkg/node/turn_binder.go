@@ -116,6 +116,26 @@ func (s *nodeTURNState) withClients(fn func(map[string]*turn.Client)) {
 	fn(clients)
 }
 
+// interruptClientConns closes control sockets without waiting for the resource
+// write lock. It interrupts Pion requests during binder cancellation; closeAll
+// performs the normal ownership teardown after those requests have returned.
+func (s *nodeTURNState) interruptClientConns() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	conns := make([]net.PacketConn, 0, len(s.clientConns))
+	for _, conn := range s.clientConns {
+		if conn != nil {
+			conns = append(conns, conn)
+		}
+	}
+	s.mu.RUnlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
 func (s *nodeTURNState) hasAllocation(serverURL string) bool {
 	if s == nil {
 		return false
@@ -662,7 +682,13 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-permTicker.C:
-				if n.refreshTURNPermissions() {
+				if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if n.refreshTURNPermissions(ctx) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 					// A sustained permission-refresh failure retires only the
 					// affected server allocation; immediately recreate that one.
 					bind()
@@ -775,6 +801,11 @@ func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool
 	}
 
 	wg.Wait()
+	// A successful allocation may race node cancellation. Do not register
+	// listeners or reconcile stale addresses on a Host entering shutdown.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	elapsed := time.Since(startTime)
 	log.Debug("TURN bind cycle completed in %v: %d success, %d failure(s)", elapsed, successes, failures)
@@ -786,6 +817,9 @@ func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool
 		newAddrs := make([]multiaddr.Multiaddr, 0, len(discovered)+len(oldAddrs))
 		newSet := make(map[string]bool, len(discovered)+len(oldAddrs))
 		for _, ma := range discovered {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			// allocateTURNRelay closes an old listener first when the same
 			// relay endpoint is reallocated onto a replacement PacketConn.
 			if err := n.Host.Network().Listen(ma); err != nil {
@@ -1255,7 +1289,25 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 }
 
 // refreshTURNPermissions creates TURN permissions for known peer addresses.
-func (n *Node) refreshTURNPermissions() bool {
+func (n *Node) refreshTURNPermissions(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Pion's CreatePermission API has no context parameter. Closing its
+	// control sockets interrupts pending transactions on node cancellation.
+	interruptDone := make(chan struct{})
+	stopInterrupt := context.AfterFunc(ctx, func() {
+		n.turnState.interruptClientConns()
+		close(interruptDone)
+	})
+	defer func() {
+		if !stopInterrupt() {
+			<-interruptDone
+		}
+	}()
+	if ctx.Err() != nil {
+		return false
+	}
 	addrs := n.collectPeerAddresses()
 	if len(addrs) == 0 {
 		log.Debug("TURN permissions: no peer addresses to authorize")
