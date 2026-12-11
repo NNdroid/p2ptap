@@ -166,8 +166,9 @@ type relayStreamPool struct {
 	node         *Node // back-reference for overlay-relay-hop circuit breaking
 	wg           sync.WaitGroup
 	admissionWG  sync.WaitGroup // Add is serialized with closed under mu
-	closed       bool           // guarded by mu; prevents new relay conns once shutdown begins
+	closed       bool // guarded by mu; prevents new relay conns once shutdown begins
 	shutdownOnce sync.Once
+}
 
 	// candidateSince records, per hop, the first time the pool's reaper observed
 	// the hop's conn in the "orphaned" (disconnected) state. A conn whose
