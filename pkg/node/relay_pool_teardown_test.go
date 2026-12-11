@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/test"
@@ -146,5 +147,57 @@ func TestRelayStreamPoolShutdownDrains(t *testing.T) {
 	p.shutdown()
 	if got := p.getOrCreate(hop); got != nil {
 		t.Fatal("repeated shutdown must keep relay admission closed")
+	}
+}
+
+
+// TestRelayPoolTeardownCancelsAllBeforeWaiting prevents per-peer stream
+// deadlines from accumulating serially during a pool shutdown. Every writer
+// must observe cancellation before teardown waits for any individual writer.
+func TestRelayPoolTeardownCancelsAllBeforeWaiting(t *testing.T) {
+	first := newTestRelayConn(t)
+	second := newTestRelayConn(t)
+	conns := []*relayConn{first, second}
+
+	release := make(chan struct{})
+	firstCancelled := make(chan struct{})
+	secondCancelled := make(chan struct{})
+	for i, rc := range conns {
+		rc.wg.Add(1)
+		seen := firstCancelled
+		if i == 1 {
+			seen = secondCancelled
+		}
+		go func(rc *relayConn, cancelled chan struct{}) {
+			<-rc.ctx.Done()
+			close(cancelled)
+			<-release
+			rc.wg.Done()
+		}(rc, seen)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		teardownRelayConns(conns)
+		close(done)
+	}()
+
+	waitCancelled := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		case <-time.After(time.Second):
+			return false
+		}
+	}
+	bothCancelled := waitCancelled(firstCancelled) && waitCancelled(secondCancelled)
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("teardown did not finish after all writers were released")
+	}
+	if !bothCancelled {
+		t.Fatal("teardown waited for one writer before cancelling every relay writer")
 	}
 }
