@@ -26,26 +26,26 @@ import (
 // predecessor drains adds a few more. 32 leaves real headroom for that overlap
 // while still stopping a flood, which is all this gate is for.
 const (
-	maxStreamsPerPeerData  = 32
-	maxStreamsPerPeerRelay = 16
-	maxStreamsPerPeerEcho  = 8
+	maxStreamsPerPeerData        = 32
+	maxStreamsPerPeerRelay       = 16
+	maxStreamsPerPeerEcho        = 8
 	// LSA and meta each keep ONE long-lived persistent stream per peer (the
 	// lsaPool/metaPool reuse path), so a bound of 4 leaves headroom for a
 	// reconnect window while stopping a flood of short-lived streams that
 	// would otherwise pin a 64-65 KiB buffer plus a goroutine each.
-	maxStreamsPerPeerLSA  = 4
-	maxStreamsPerPeerMeta = 4
-	maxStreamsPerPeerRelayCtrl = 8
+	maxStreamsPerPeerLSA         = 4
+	maxStreamsPerPeerMeta        = 4
+	maxStreamsPerPeerRelayCtrl   = 8
 	maxStreamsPerPeerTapProbeAck = 8
 	maxStreamsPerPeerWebRTCSignal = 4
 )
 
 type streamGate struct {
-	mu sync.Mutex
-	per map[peer.ID]int
-	max int
+	mu     sync.Mutex
+	per    map[peer.ID]int
+	max    int
 	closed bool
-	wg sync.WaitGroup
+	wg     sync.WaitGroup
 }
 
 func newStreamGate(max int) *streamGate {
@@ -84,13 +84,17 @@ func (g *streamGate) wait() { g.wg.Wait() }
 
 func (n *Node) stopInboundStreamAdmission() {
 	for _, g := range []*streamGate{n.streamGateData, n.streamGateRelay, n.streamGateEcho, n.streamGateLSA, n.streamGateMeta, n.streamGateRelayCtrl, n.streamGateTapProbeAck, n.streamGateWebRTCSignal} {
-		if g != nil { g.stop() }
+		if g != nil {
+			g.stop()
+		}
 	}
 }
 
 func (n *Node) waitInboundStreams() {
 	for _, g := range []*streamGate{n.streamGateData, n.streamGateRelay, n.streamGateEcho, n.streamGateLSA, n.streamGateMeta, n.streamGateRelayCtrl, n.streamGateTapProbeAck, n.streamGateWebRTCSignal} {
-		if g != nil { g.wait() }
+		if g != nil {
+			g.wait()
+		}
 	}
 }
 
