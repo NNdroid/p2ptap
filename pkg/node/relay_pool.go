@@ -268,8 +268,11 @@ func (p *relayStreamPool) reapOrphaned() {
 	}
 	p.mu.Unlock()
 
+	// Cancel every reaped writer before waiting for any one of them. A
+	// sequential cancel-and-wait loop could spend one stream write deadline
+	// per peer, making a large orphan sweep delay Node.Close's Host teardown.
+	teardownRelayConns(toReap)
 	for _, rc := range toReap {
-		p.teardownConn(rc)
 		relayLog.Warn("[relay-pool] reaped orphaned relay conn for %s: hop disconnected for %s; will lazily rebuild if it returns",
 			rc.peer.ShortString(), overlayRelayBlacklistTTL)
 	}
@@ -320,14 +323,26 @@ func (p *relayStreamPool) hopStreamLive(hop peer.ID) bool {
 // resources. It is safe to call on a conn that is no longer in p.conns (the map
 // entry is removed by the caller first). Idempotent via the conn's cancel.
 func (p *relayStreamPool) teardownConn(rc *relayConn) {
-	rc.cancel()  // unblocks writeLoop (context-aware NewStream/wait paths)
-	rc.wg.Wait() // wait for the goroutine to exit and drain/close
-	// drainAll() again: writeLoop drains once on exit, but writeCh is buffered
-	// and never closed, so a Submit that already held this rc can still enqueue
-	// after that drain and get a successful send with nobody left to consume it.
-	// drainAll is safe to race — each job is received exactly once.
-	rc.drainAll()
-	rc.closeStream() // best-effort final stream close (idempotent)
+	teardownRelayConns([]*relayConn{rc})
+}
+
+// teardownRelayConns cancels every writer before waiting for any of them. A
+// writer can be inside NewStream or a stream write with a deadline; waiting
+// after each individual cancel would serialize those deadlines across peers.
+// The second pass waits for exit, drains jobs queued by racing Submit calls,
+// and closes any remaining stream.
+func teardownRelayConns(conns []*relayConn) {
+	for _, rc := range conns {
+		rc.cancel() // unblocks context-aware NewStream and wait paths
+	}
+	for _, rc := range conns {
+		rc.wg.Wait()
+		// writeLoop drains once on exit, but writeCh is buffered and never
+		// closed, so a Submit that already held this rc can enqueue afterward.
+		// drainAll is safe to race — each job is received exactly once.
+		rc.drainAll()
+		rc.closeStream() // best-effort final stream close (idempotent)
+	}
 }
 
 // relaySubmitFail is the reason a relayPool.SubmitReason call rejected a frame.
@@ -544,12 +559,11 @@ func (p *relayStreamPool) shutdown() {
 		p.conns = make(map[peer.ID]*relayConn)
 		p.mu.Unlock()
 
-		// Teardown OUTSIDE the lock: teardownConn drains queued jobs, and their
-		// onFail callbacks may call back into Submit (getOrCreate takes p.mu), so
-		// draining under the lock would deadlock.
-		for _, rc := range dead {
-			p.teardownConn(rc)
-		}
+		// Teardown OUTSIDE the lock: draining queued jobs invokes onFail
+		// callbacks that may call back into Submit (getOrCreate takes p.mu).
+		// Cancel all writers first so shutdown latency is bounded by the slowest
+		// in-flight stream operation, not the sum across every relay peer.
+		teardownRelayConns(dead)
 	})
 }
 
