@@ -106,8 +106,9 @@ func TestHasTURNCredentials(t *testing.T) {
 
 
 type turnStateTestPacketConn struct {
-	closed  atomic.Bool
-	onClose func()
+	closed       atomic.Bool
+	lastDeadline atomic.Int64
+	onClose      func()
 }
 
 func (c *turnStateTestPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
@@ -127,7 +128,10 @@ func (c *turnStateTestPacketConn) Close() error {
 func (c *turnStateTestPacketConn) LocalAddr() net.Addr {
 	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 40000}
 }
-func (c *turnStateTestPacketConn) SetDeadline(time.Time) error { return nil }
+func (c *turnStateTestPacketConn) SetDeadline(deadline time.Time) error {
+	c.lastDeadline.Store(deadline.UnixNano())
+	return nil
+}
 func (c *turnStateTestPacketConn) SetReadDeadline(time.Time) error { return nil }
 func (c *turnStateTestPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
@@ -137,14 +141,21 @@ func TestNodeTURNStateInterruptClientConns(t *testing.T) {
 	state.addClient("turn:relay.example:3478", nil, conn)
 
 	state.interruptClientConns()
-	if !conn.closed.Load() {
-		t.Fatal("interruptClientConns did not close the TURN control socket")
+	if conn.closed.Load() {
+		t.Fatal("interruptClientConns closed the TURN control socket before allocation deallocation")
+	}
+	if conn.lastDeadline.Load() == 0 {
+		t.Fatal("interruptClientConns did not set an immediate deadline")
 	}
 	state.mu.RLock()
 	got := state.clientConns["turn:relay.example:3478"]
 	state.mu.RUnlock()
 	if got != conn {
 		t.Fatal("interruptClientConns unexpectedly changed TURN resource ownership")
+	}
+	state.restoreClientConnDeadlines()
+	if conn.lastDeadline.Load() != 0 {
+		t.Fatal("restoreClientConnDeadlines did not clear the interruption deadline")
 	}
 	state.closeAll()
 }
