@@ -110,14 +110,20 @@ type turnStateTestPacketConn struct {
 	closed       atomic.Bool
 	lastDeadline atomic.Int64
 	onClose      func()
+	writes       chan []byte
 }
 
 func (c *turnStateTestPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
 	return 0, nil, net.ErrClosed
 }
-func (c *turnStateTestPacketConn) WriteTo([]byte, net.Addr) (int, error) {
-	if c.closed.Load() { return 0, net.ErrClosed }
-	return 0, nil
+func (c *turnStateTestPacketConn) WriteTo(payload []byte, _ net.Addr) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if c.writes != nil {
+		c.writes <- append([]byte(nil), payload...)
+	}
+	return len(payload), nil
 }
 func (c *turnStateTestPacketConn) Close() error {
 	if c.onClose != nil {
