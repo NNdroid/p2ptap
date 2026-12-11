@@ -35,12 +35,16 @@ const (
 	// would otherwise pin a 64-65 KiB buffer plus a goroutine each.
 	maxStreamsPerPeerLSA  = 4
 	maxStreamsPerPeerMeta = 4
+	maxStreamsPerPeerRelayCtrl = 8
+	maxStreamsPerPeerTapProbeAck = 8
 )
 
 type streamGate struct {
-	mu  sync.Mutex
+	mu sync.Mutex
 	per map[peer.ID]int
 	max int
+	closed bool
+	wg sync.WaitGroup
 }
 
 func newStreamGate(max int) *streamGate {
@@ -50,20 +54,42 @@ func newStreamGate(max int) *streamGate {
 func (g *streamGate) acquire(p peer.ID) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.per[p] >= g.max {
+	if g.closed || g.per[p] >= g.max {
 		return false
 	}
 	g.per[p]++
+	g.wg.Add(1)
 	return true
 }
 
 func (g *streamGate) release(p peer.ID) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.per[p] <= 1 {
 		delete(g.per, p)
 	} else {
 		g.per[p]--
+	}
+	g.mu.Unlock()
+	g.wg.Done()
+}
+
+func (g *streamGate) stop() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+}
+
+func (g *streamGate) wait() { g.wg.Wait() }
+
+func (n *Node) stopInboundStreamAdmission() {
+	for _, g := range []*streamGate{n.streamGateData, n.streamGateRelay, n.streamGateEcho, n.streamGateLSA, n.streamGateMeta, n.streamGateRelayCtrl, n.streamGateTapProbeAck} {
+		if g != nil { g.stop() }
+	}
+}
+
+func (n *Node) waitInboundStreams() {
+	for _, g := range []*streamGate{n.streamGateData, n.streamGateRelay, n.streamGateEcho, n.streamGateLSA, n.streamGateMeta, n.streamGateRelayCtrl, n.streamGateTapProbeAck} {
+		if g != nil { g.wait() }
 	}
 }
 
