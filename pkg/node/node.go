@@ -129,11 +129,14 @@ type Node struct {
 	// a stream flood from pinning a 65 KiB buffer + goroutine per stream without
 	// bound; the NullResourceManager must stay for the TAP path, so the cap has
 	// to live here, per peer.
-	streamGateData  *streamGate
-	streamGateRelay *streamGate
-	streamGateEcho  *streamGate
-	streamGateLSA   *streamGate
-	streamGateMeta  *streamGate
+	streamGateData          *streamGate
+	streamGateRelay         *streamGate
+	streamGateEcho          *streamGate
+	streamGateLSA           *streamGate
+	streamGateMeta          *streamGate
+	streamGateRelayCtrl     *streamGate
+	streamGateTapProbeAck   *streamGate
+	streamGateWebRTCSignal  *streamGate
 	// peerLocalEpochs holds the PER-PEER anti-replay epoch this node stamps into
 	// the SeqID of every frame it sends to each remote peer. Unlike the old
 	// single node-wide conn epoch, rotating the epoch for ONE reconnecting peer
@@ -2191,7 +2194,10 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 		streamGateRelay:      newStreamGate(maxStreamsPerPeerRelay),
 		streamGateEcho:       newStreamGate(maxStreamsPerPeerEcho),
 		streamGateLSA:        newStreamGate(maxStreamsPerPeerLSA),
-		streamGateMeta:       newStreamGate(maxStreamsPerPeerMeta),
+		streamGateMeta:         newStreamGate(maxStreamsPerPeerMeta),
+		streamGateRelayCtrl:    newStreamGate(maxStreamsPerPeerRelayCtrl),
+		streamGateTapProbeAck:  newStreamGate(maxStreamsPerPeerTapProbeAck),
+		streamGateWebRTCSignal: newStreamGate(maxStreamsPerPeerWebRTCSignal),
 		relayDiag:            new(RelayDiag),
 		perPeerObf:           *newPeerObfTable(),
 		Dispatcher:           dispatcher,
@@ -2655,7 +2661,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	h.SetStreamHandler(OverlayRelayProtocolID, node.gateStream(node.streamGateRelay, node.handleRelayStream))
 	log.Debug("Stream handler registered for Overlay Relay protocol: %s", OverlayRelayProtocolID)
 
-	h.SetStreamHandler(RelayCtrlProtocolID, node.handleRelayCtrl)
+	h.SetStreamHandler(RelayCtrlProtocolID, node.gateStream(node.streamGateRelayCtrl, node.handleRelayCtrl))
 	log.Debug("Stream handler registered for Relay-Ctrl (control-plane tunnel) protocol: %s", RelayCtrlProtocolID)
 
 	// Echo protocol doubles as the unified liveness/health probe (see
@@ -2668,7 +2674,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// frame at its TAP write boundary it opens this control stream back to us
 	// (tunnelled through relay-ctrl / boot-circuit when needed) so we can tell
 	// "frame reached peer TAP but OS didn't answer" from "frame never arrived".
-	h.SetStreamHandler(TapProbeAckProtocolID, node.handleTapProbeAck)
+	h.SetStreamHandler(TapProbeAckProtocolID, node.gateStream(node.streamGateTapProbeAck, node.handleTapProbeAck))
 	log.Debug("Stream handler registered for TAP-probe ACK protocol: %s", TapProbeAckProtocolID)
 
 	// WebRTC signaling: the responder half of a full-ICE WebRTC upgrade. When a
@@ -2676,7 +2682,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 	// (higher peer.ID) opens a /p2ptap/webrtc-signal/1.0.0 stream here carrying
 	// a real SDP offer; we answer with a full-ICE answer and register the
 	// resulting data channel as a direct data path.
-	h.SetStreamHandler(WebRTCSignalProtocolID, node.handleWebRTCSignal)
+	h.SetStreamHandler(WebRTCSignalProtocolID, node.gateStream(node.streamGateWebRTCSignal, node.handleWebRTCSignal))
 	log.Debug("Stream handler registered for WebRTC signal protocol: %s", WebRTCSignalProtocolID)
 
 	node.registerSeqSyncHandler()
@@ -4688,6 +4694,7 @@ func (n *Node) Close() error {
 		}
 	}
 	n.cancel()
+	n.stopInboundStreamAdmission()
 	// Close mux handler admission before the shutdown wait begins. The mux
 	// stream readers are reset by the cancelled node context; handlers already
 	// admitted are accounted for by muxEngine.waitHandlers below.
@@ -4809,6 +4816,7 @@ func (n *Node) Close() error {
 			n.muxEngine.waitControlStreams()
 			n.muxEngine.waitDataStreams()
 		}
+		n.waitInboundStreams()
 		close(wgDone)
 	}()
 	select {

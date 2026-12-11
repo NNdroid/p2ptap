@@ -233,8 +233,20 @@ func (n *Node) registerWebRTCSignalConn(pid peer.ID, conn tpt.CapableConn) {
 		transportName = "/webrtc-signal/" + pid.String()
 	}
 	stream := n.wrapWebRTCStream(pid, conn, muxed)
+	// Reserve the data-stream admission before registering or launching the
+	// handler. This closes the scheduling gap where Node.Close could finish
+	// draining before the new goroutine reaches gateStream and registers itself.
+	if !n.streamGateData.acquire(pid) {
+		_ = stream.Reset()
+		_ = conn.Close()
+		n.noteWebRTCSignalFailure(pid)
+		return
+	}
 	n.Dispatcher.RegisterStream(pid, streamRegistryKey(stream), stream)
-	go n.handleStream(stream)
+	go func() {
+		defer n.streamGateData.release(pid)
+		n.handleStream(stream)
+	}()
 
 	n.setWebRTCSignalStatus(pid, "up")
 	log.Info("WebRTC signaling link to %s established via %s", pid.ShortString(), transportName)
