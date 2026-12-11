@@ -83,13 +83,13 @@ func (g *streamGate) stop() {
 func (g *streamGate) wait() { g.wg.Wait() }
 
 func (n *Node) stopInboundStreamAdmission() {
-	for _, g := range []*streamGate{n.streamGateData, n.streamGateRelay, n.streamGateEcho, n.streamGateLSA, n.streamGateMeta, n.streamGateRelayCtrl, n.streamGateTapProbeAck} {
+	for _, g := range []*streamGate{n.streamGateData, n.streamGateRelay, n.streamGateEcho, n.streamGateLSA, n.streamGateMeta, n.streamGateRelayCtrl, n.streamGateTapProbeAck, n.streamGateWebRTCSignal} {
 		if g != nil { g.stop() }
 	}
 }
 
 func (n *Node) waitInboundStreams() {
-	for _, g := range []*streamGate{n.streamGateData, n.streamGateRelay, n.streamGateEcho, n.streamGateLSA, n.streamGateMeta, n.streamGateRelayCtrl, n.streamGateTapProbeAck} {
+	for _, g := range []*streamGate{n.streamGateData, n.streamGateRelay, n.streamGateEcho, n.streamGateLSA, n.streamGateMeta, n.streamGateRelayCtrl, n.streamGateTapProbeAck, n.streamGateWebRTCSignal} {
 		if g != nil { g.wait() }
 	}
 }
