@@ -139,4 +139,12 @@ func TestRelayStreamPoolShutdownDrains(t *testing.T) {
 	if got := len(rc.writeCh); got != 0 {
 		t.Fatalf("shutdown must leave the queue empty, got %d jobs left", got)
 	}
+	if got := p.getOrCreate(hop); got != nil {
+		t.Fatal("getOrCreate must reject new relay conns after shutdown")
+	}
+	// Repeated shutdown must remain safe and must not reopen admission.
+	p.shutdown()
+	if got := p.getOrCreate(hop); got != nil {
+		t.Fatal("repeated shutdown must keep relay admission closed")
+	}
 }
