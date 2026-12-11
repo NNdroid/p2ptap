@@ -683,12 +683,12 @@ func (n *Node) startTURNBinder(ctx context.Context) {
 				return
 			case <-permTicker.C:
 				if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if n.refreshTURNPermissions(ctx) {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+					return
+				}
+				if n.refreshTURNPermissions(ctx) {
+					if ctx.Err() != nil {
+						return
+					}
 					// A sustained permission-refresh failure retires only the
 					// affected server allocation; immediately recreate that one.
 					bind()
