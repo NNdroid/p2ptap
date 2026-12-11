@@ -164,6 +164,70 @@ func TestReconcileRoamRemoves(t *testing.T) {
 	}
 }
 
+func TestRoamDebouncerStopWaitsForRunningCallback(t *testing.T) {
+	old := roamDebounce
+	roamDebounce = 10 * time.Millisecond
+	defer func() { roamDebounce = old }()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	stopped := make(chan struct{})
+	d := newRoamDebouncer(func() {
+		close(entered)
+		<-release
+	})
+	d.start()
+	d.trigger()
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("debouncer callback did not start")
+	}
+
+	go func() {
+		d.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while callback was still running")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("stop did not return after callback exited")
+	}
+}
+
+func TestRoamDebouncerStopPreventsPendingCallback(t *testing.T) {
+	old := roamDebounce
+	roamDebounce = 100 * time.Millisecond
+	defer func() { roamDebounce = old }()
+
+	var mu sync.Mutex
+	calls := 0
+	d := newRoamDebouncer(func() {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+	})
+	d.start()
+	d.trigger()
+	d.stop()
+	time.Sleep(2 * roamDebounce)
+
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("callback ran %d times after stop, want 0", got)
+	}
+}
+
 func TestRoamDebouncerCoalesces(t *testing.T) {
 	old := roamDebounce
 	roamDebounce = 30 * time.Millisecond
