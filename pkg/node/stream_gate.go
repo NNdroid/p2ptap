@@ -37,6 +37,7 @@ const (
 	maxStreamsPerPeerMeta = 4
 	maxStreamsPerPeerRelayCtrl = 8
 	maxStreamsPerPeerTapProbeAck = 8
+	maxStreamsPerPeerWebRTCSignal = 4
 )
 
 type streamGate struct {
