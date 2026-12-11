@@ -129,7 +129,11 @@ func (c *turnStateTestPacketConn) LocalAddr() net.Addr {
 	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 40000}
 }
 func (c *turnStateTestPacketConn) SetDeadline(deadline time.Time) error {
-	c.lastDeadline.Store(deadline.UnixNano())
+	if deadline.IsZero() {
+		c.lastDeadline.Store(0)
+	} else {
+		c.lastDeadline.Store(deadline.UnixNano())
+	}
 	return nil
 }
 func (c *turnStateTestPacketConn) SetReadDeadline(time.Time) error { return nil }
