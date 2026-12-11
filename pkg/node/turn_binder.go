@@ -723,6 +723,9 @@ func (n *Node) turnBindOnce(ctx context.Context) error {
 // allocation in the same cycle, but a second failure is left for the periodic
 // recovery ticker instead of recursively allocating forever.
 func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	servers := n.config().TurnServers
 	if len(servers) == 0 {
 		// Hot reload may remove TURN configuration after a previous
@@ -1345,8 +1348,14 @@ func (n *Node) refreshTURNPermissions(ctx context.Context) bool {
 		wg.Wait()
 	})
 
+	if ctx.Err() != nil {
+		return false
+	}
 	rebind := false
 	for _, result := range results {
+		if ctx.Err() != nil {
+			return false
+		}
 		if n.turnState.recordClientRefresh(result.serverURL, result.err) {
 			log.Warn("TURN server %s failed three consecutive permission refreshes; retiring its allocation", result.serverURL)
 			n.retireTURNServer(result.serverURL)
