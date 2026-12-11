@@ -874,7 +874,7 @@ func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool
 		n.turnState.setRelayAddrs(newAddrs)
 		// Authorize already-discovered peers immediately after publishing the
 		// relay addresses. The first periodic refresh is otherwise 60s away.
-		if n.refreshTURNPermissions() {
+		if n.refreshTURNPermissions(ctx) {
 			// Refresh failures may have retired an existing allocation. Allow
 			// one immediate replacement, then defer further recovery to the
 			// periodic ticker to avoid an unbounded recursive allocation loop.
