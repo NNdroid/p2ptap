@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"net"
-	"sync/atomic"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
