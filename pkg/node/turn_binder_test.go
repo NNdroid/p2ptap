@@ -787,14 +787,19 @@ func TestInterruptPacketConnOnContextCanBeStopped(t *testing.T) {
 func TestBootTURNCleanupClosesRelaysBeforeControlSockets(t *testing.T) {
 	const server = "turn:cleanup.example:3478"
 
+	control := &turnStateTestPacketConn{}
+	client, err := turn.NewClient(&turn.ClientConfig{Conn: control})
+	if err != nil {
+		t.Fatalf("create TURN client: %v", err)
+	}
+
 	turnClients.Lock()
 	oldClients := turnClients.m
-	turnClients.m = map[string]*turn.Client{server: {}}
+	turnClients.m = map[string]*turn.Client{server: client}
 	turnClients.Unlock()
 
 	turnClientConns.Lock()
 	oldClientConns := turnClientConns.m
-	control := &turnStateTestPacketConn{}
 	turnClientConns.m = map[string]net.PacketConn{server: control}
 	turnClientConns.Unlock()
 
