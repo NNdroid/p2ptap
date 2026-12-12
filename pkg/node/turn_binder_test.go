@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/multiformats/go-multiaddr"
+	"github.com/pion/stun/v3"
 	turn "github.com/pion/turn/v4"
 )
 
@@ -109,14 +110,20 @@ type turnStateTestPacketConn struct {
 	closed       atomic.Bool
 	lastDeadline atomic.Int64
 	onClose      func()
+	writes       chan []byte
 }
 
 func (c *turnStateTestPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
 	return 0, nil, net.ErrClosed
 }
-func (c *turnStateTestPacketConn) WriteTo([]byte, net.Addr) (int, error) {
-	if c.closed.Load() { return 0, net.ErrClosed }
-	return 0, nil
+func (c *turnStateTestPacketConn) WriteTo(payload []byte, _ net.Addr) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if c.writes != nil {
+		c.writes <- append([]byte(nil), payload...)
+	}
+	return len(payload), nil
 }
 func (c *turnStateTestPacketConn) Close() error {
 	if c.onClose != nil {
@@ -139,28 +146,73 @@ func (c *turnStateTestPacketConn) SetDeadline(deadline time.Time) error {
 func (c *turnStateTestPacketConn) SetReadDeadline(time.Time) error { return nil }
 func (c *turnStateTestPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
-func TestNodeTURNStateInterruptClientConns(t *testing.T) {
+func TestTURNTransactionInterruptPreservesClientListener(t *testing.T) {
 	state := newNodeTURNState()
-	conn := &turnStateTestPacketConn{}
-	state.addClient("turn:relay.example:3478", nil, conn)
+	conn := &turnStateTestPacketConn{writes: make(chan []byte, 4)}
+	client, err := turn.NewClient(&turn.ClientConfig{
+		Conn:           conn,
+		TURNServerAddr: "192.0.2.10:3478",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.addClient("turn:relay.example:3478", client, conn)
 
-	state.interruptClientConns()
+	runTransaction := func() (<-chan error, []byte) {
+		t.Helper()
+		msg, buildErr := stun.Build(stun.TransactionID, stun.BindingRequest)
+		if buildErr != nil {
+			t.Fatal(buildErr)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, txErr := client.PerformTransaction(msg, &net.UDPAddr{
+				IP: net.IPv4(192, 0, 2, 10), Port: 3478,
+			}, false)
+			done <- txErr
+		}()
+		select {
+		case raw := <-conn.writes:
+			return done, raw
+		case <-time.After(time.Second):
+			t.Fatal("TURN transaction did not write its request")
+			return nil, nil
+		}
+	}
+
+	// A pending request must be interrupted without killing Client.Listen's
+	// control socket; the same Client must still complete a later transaction.
+	firstDone, _ := runTransaction()
+	state.interruptClientTransactions()
+	select {
+	case err := <-firstDone:
+		if err == nil {
+			t.Fatal("interrupted TURN transaction unexpectedly succeeded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("interruptClientTransactions did not unblock pending transaction")
+	}
 	if conn.closed.Load() {
-		t.Fatal("interruptClientConns closed the TURN control socket before allocation deallocation")
+		t.Fatal("interruptClientTransactions closed the TURN control socket")
 	}
-	if conn.lastDeadline.Load() == 0 {
-		t.Fatal("interruptClientConns did not set an immediate deadline")
+
+	secondDone, request := runTransaction()
+	response := append([]byte(nil), request...)
+	response[0], response[1] = 0x01, 0x01 // Binding Success Response.
+	if _, err := client.HandleInbound(response, &net.UDPAddr{
+		IP: net.IPv4(192, 0, 2, 10), Port: 3478,
+	}); err != nil {
+		t.Fatalf("HandleInbound response: %v", err)
 	}
-	state.mu.RLock()
-	got := state.clientConns["turn:relay.example:3478"]
-	state.mu.RUnlock()
-	if got != conn {
-		t.Fatal("interruptClientConns unexpectedly changed TURN resource ownership")
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("transaction after interruption failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("transaction after interruption did not complete")
 	}
-	state.restoreClientConnDeadlines()
-	if conn.lastDeadline.Load() != 0 {
-		t.Fatal("restoreClientConnDeadlines did not clear the interruption deadline")
-	}
+
 	state.closeAll()
 }
 
