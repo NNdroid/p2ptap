@@ -1438,21 +1438,24 @@ func (n *Node) collectPeerAddresses() []net.Addr {
 	return addrs
 }
 
-// closeTURNRelayListeners unregisters every relay multiaddr owned by this
-// binder before its PacketConns are closed during node shutdown.
-// closeTURNResources deallocates relay sockets before unregistering their
-// listeners. RelayConn.Close sends Refresh(LIFETIME=0) using the live client.
+// closeTURNResources unregisters relay listeners before closing their
+// PacketConns. The QUIC listener owns the shared PacketConn through
+// quicreuse; closing the PacketConn first makes its Accept loop observe an
+// unexpected socket error and report an unintentionally closed listener.
+// Closing the listener closes the RelayConn, which sends Refresh(LIFETIME=0)
+// while the owning TURN client and control socket are still alive. closeAll
+// then closes the remaining TURN resources.
 func (n *Node) closeTURNResources() {
 	if n == nil {
 		return
 	}
 	addrs := n.turnState.getRelayAddrs()
-	n.turnState.closeAll()
 	if n.Host != nil {
 		for _, ma := range addrs {
 			n.CloseListenAddrs(ma)
 		}
 	}
+	n.turnState.closeAll()
 }
 
 // extractIPFromMultiaddr extracts a net.Addr from a multiaddr.
