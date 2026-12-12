@@ -858,15 +858,16 @@ func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool
 			staleListeners = append(staleListeners, ma)
 		}
 
-		// Keep clients for every still-configured server, even if a transient
-		// allocation failure prevented this cycle from replacing its client.
-		// Close obsolete relay allocations before their owning clients and
-		// control sockets so RelayConn.Close can send a deallocation request.
-		n.turnState.removeRelayConnsNotIn(keepConnKeys)
-		n.turnState.removeClientsNotIn(configuredServers)
+		// Stop stale QUIC accept loops before closing their shared relay
+		// PacketConns. Keep clients for every still-configured server, even if
+		// a transient allocation failure prevented this cycle from replacing
+		// its client. RelayConn.Close must run before its owning client and
+		// control socket are closed so it can send the deallocation request.
 		for _, ma := range staleListeners {
 			n.CloseListenAddrs(ma)
 		}
+		n.turnState.removeRelayConnsNotIn(keepConnKeys)
+		n.turnState.removeClientsNotIn(configuredServers)
 
 		log.Info("TURN relay addresses UPDATED: %v", newAddrs)
 		n.turnState.setRelayAddrs(newAddrs)
@@ -900,13 +901,14 @@ func (n *Node) turnBindOnceAttempt(ctx context.Context, allowImmediateRetry bool
 			}
 			staleListeners = append(staleListeners, ma)
 		}
-		// Close obsolete relay allocations before their owning clients and
-		// control sockets so RelayConn.Close can send a deallocation request.
-		n.turnState.removeRelayConnsNotIn(keepConnKeys)
-		n.turnState.removeClientsNotIn(configuredServers)
+		// Stop stale QUIC accept loops before closing their shared relay
+		// PacketConns. RelayConn.Close must run before its owning client and
+		// control socket are closed so it can send the deallocation request.
 		for _, ma := range staleListeners {
 			n.CloseListenAddrs(ma)
 		}
+		n.turnState.removeRelayConnsNotIn(keepConnKeys)
+		n.turnState.removeClientsNotIn(configuredServers)
 		n.turnState.setRelayAddrs(retainedAddrs)
 		if len(retainedAddrs) > 0 {
 			log.Warn("TURN bind cycle produced no results — keeping %d configured relay address(es)", len(retainedAddrs))
@@ -1281,8 +1283,9 @@ func (n *Node) allocateTURNRelay(ctx context.Context, serverURL string) ([]multi
 	ma, relayAddrStr := allocation.multiaddr, allocation.relayAddr
 	log.Info("TURN relay allocated: %s (relay=%s)", ma.String(), relayAddrStr)
 	if oldRelay, exists := n.turnState.getRelayConn(relayAddrStr); exists {
-		_ = oldRelay.Close()
+		// Stop the QUIC accept loop before closing the shared PacketConn.
 		n.CloseListenAddrs(ma)
+		_ = oldRelay.Close()
 	}
 	n.turnState.addRelayConn(relayAddrStr, serverURL, allocation.relay)
 	n.turnState.addClient(serverURL, allocation.client, allocation.controlConn)
@@ -1365,10 +1368,13 @@ func (n *Node) refreshTURNPermissions(ctx context.Context) bool {
 
 func (n *Node) retireTURNServer(serverURL string) {
 	addrs := n.turnState.relayAddrsForServer(serverURL)
-	n.turnState.retireServer(serverURL)
+	// Stop the QUIC accept loops before retireServer closes their shared
+	// RelayConns. The TURN clients remain alive until those closes send their
+	// allocation deallocation requests.
 	for _, ma := range addrs {
 		n.CloseListenAddrs(ma)
 	}
+	n.turnState.retireServer(serverURL)
 }
 
 // isTURNPeerPublicIP excludes private and shared-carrier address space.
@@ -1438,21 +1444,24 @@ func (n *Node) collectPeerAddresses() []net.Addr {
 	return addrs
 }
 
-// closeTURNRelayListeners unregisters every relay multiaddr owned by this
-// binder before its PacketConns are closed during node shutdown.
-// closeTURNResources deallocates relay sockets before unregistering their
-// listeners. RelayConn.Close sends Refresh(LIFETIME=0) using the live client.
+// closeTURNResources unregisters relay listeners before closing their
+// PacketConns. The QUIC listener owns the shared PacketConn through
+// quicreuse; closing the PacketConn first makes its Accept loop observe an
+// unexpected socket error and report an unintentionally closed listener.
+// Listener.Close stops the QUIC accept loop first. closeAll then closes the
+// RelayConn, which sends Refresh(LIFETIME=0) while its owning TURN client and
+// control socket are still alive, before closing those remaining resources.
 func (n *Node) closeTURNResources() {
 	if n == nil {
 		return
 	}
 	addrs := n.turnState.getRelayAddrs()
-	n.turnState.closeAll()
 	if n.Host != nil {
 		for _, ma := range addrs {
 			n.CloseListenAddrs(ma)
 		}
 	}
+	n.turnState.closeAll()
 }
 
 // extractIPFromMultiaddr extracts a net.Addr from a multiaddr.
