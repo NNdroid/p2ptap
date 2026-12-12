@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -10,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p"
+	quictransport "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/pion/stun/v3"
 	turn "github.com/pion/turn/v4"
@@ -778,5 +781,95 @@ func TestInterruptPacketConnOnContextCanBeStopped(t *testing.T) {
 	cancel()
 	if conn.closed.Load() {
 		t.Fatal("control socket closed after cancellation callback was stopped")
+	}
+}
+
+
+type turnListenerOrderPacketConn struct {
+	addr      *net.UDPAddr
+	closed    chan struct{}
+	closeOnce sync.Once
+	onClose   func()
+}
+
+func (c *turnListenerOrderPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closed
+	return 0, nil, net.ErrClosed
+}
+func (c *turnListenerOrderPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	default:
+		return len(p), nil
+	}
+}
+func (c *turnListenerOrderPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+		close(c.closed)
+	})
+	return nil
+}
+func (c *turnListenerOrderPacketConn) LocalAddr() net.Addr { return c.addr }
+func (c *turnListenerOrderPacketConn) SetDeadline(time.Time) error { return nil }
+func (c *turnListenerOrderPacketConn) SetReadDeadline(time.Time) error { return nil }
+func (c *turnListenerOrderPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+// TestCloseTURNResourcesUnregistersListenerBeforeClosingRelayConn verifies
+// that shutdown removes the QUIC listener before its shared TURN PacketConn is
+// closed. Otherwise the swarm Accept loop observes an unexpected socket close
+// and reports an unintentional listener failure.
+func TestCloseTURNResourcesUnregistersListenerBeforeClosingRelayConn(t *testing.T) {
+	port := freeUDPPort(t)
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	listenAddr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &turnListenerOrderPacketConn{addr: addr, closed: make(chan struct{})}
+	var h host.Host
+	closeSawListenerRemoved := make(chan bool, 1)
+	conn.onClose = func() {
+		for _, current := range h.Network().ListenAddresses() {
+			if current.Equal(listenAddr) {
+				closeSawListenerRemoved <- false
+				return
+			}
+		}
+		closeSawListenerRemoved <- true
+	}
+	h, err = libp2p.New(
+		QUICReuseOption(func(string, *net.UDPAddr) (net.PacketConn, error) {
+			return conn, nil
+		}),
+		libp2p.Transport(quictransport.NewTransport),
+		libp2p.ListenAddrs(listenAddr),
+	)
+	if err != nil {
+		t.Fatalf("create QUIC host: %v", err)
+	}
+	defer h.Close()
+
+	state := newNodeTURNState()
+	state.addRelayConn(addr.String(), "turn:relay.example:3478", conn)
+	state.setRelayAddrs([]multiaddr.Multiaddr{listenAddr})
+	n := &Node{Host: h, turnState: state}
+	n.closeTURNResources()
+
+	select {
+	case removed := <-closeSawListenerRemoved:
+		if !removed {
+			t.Fatal("TURN relay PacketConn closed while its QUIC listener was still registered")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("TURN relay PacketConn was not closed")
+	}
+	for _, current := range h.Network().ListenAddresses() {
+		if current.Equal(listenAddr) {
+			t.Fatalf("relay listener %s remained registered after closeTURNResources", listenAddr)
+		}
 	}
 }
