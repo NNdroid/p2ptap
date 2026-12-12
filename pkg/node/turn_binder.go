@@ -1442,9 +1442,9 @@ func (n *Node) collectPeerAddresses() []net.Addr {
 // PacketConns. The QUIC listener owns the shared PacketConn through
 // quicreuse; closing the PacketConn first makes its Accept loop observe an
 // unexpected socket error and report an unintentionally closed listener.
-// Closing the listener closes the RelayConn, which sends Refresh(LIFETIME=0)
-// while the owning TURN client and control socket are still alive. closeAll
-// then closes the remaining TURN resources.
+// Listener.Close stops the QUIC accept loop first. closeAll then closes the
+// RelayConn, which sends Refresh(LIFETIME=0) while its owning TURN client and
+// control socket are still alive, before closing those remaining resources.
 func (n *Node) closeTURNResources() {
 	if n == nil {
 		return
