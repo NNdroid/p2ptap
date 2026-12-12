@@ -146,9 +146,68 @@ func (c *turnStateTestPacketConn) SetDeadline(deadline time.Time) error {
 func (c *turnStateTestPacketConn) SetReadDeadline(time.Time) error { return nil }
 func (c *turnStateTestPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
+type turnListenerPacket struct {
+	payload []byte
+	from    net.Addr
+}
+
+type turnListenerTestPacketConn struct {
+	writes     chan []byte
+	reads      chan turnListenerPacket
+	readCalls  chan struct{}
+	closed     chan struct{}
+	closeOnce  sync.Once
+	closedFlag atomic.Bool
+}
+
+func newTurnListenerTestPacketConn() *turnListenerTestPacketConn {
+	return &turnListenerTestPacketConn{
+		writes:    make(chan []byte, 4),
+		reads:     make(chan turnListenerPacket, 4),
+		readCalls: make(chan struct{}, 4),
+		closed:    make(chan struct{}),
+	}
+}
+
+func (c *turnListenerTestPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
+	select {
+	case c.readCalls <- struct{}{}:
+	default:
+	}
+	select {
+	case packet := <-c.reads:
+		return copy(buf, packet.payload), packet.from, nil
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (c *turnListenerTestPacketConn) WriteTo(payload []byte, _ net.Addr) (int, error) {
+	if c.closedFlag.Load() {
+		return 0, net.ErrClosed
+	}
+	c.writes <- append([]byte(nil), payload...)
+	return len(payload), nil
+}
+
+func (c *turnListenerTestPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closedFlag.Store(true)
+		close(c.closed)
+	})
+	return nil
+}
+
+func (c *turnListenerTestPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 40000}
+}
+func (c *turnListenerTestPacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *turnListenerTestPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *turnListenerTestPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
 func TestTURNTransactionInterruptPreservesClientListener(t *testing.T) {
 	state := newNodeTURNState()
-	conn := &turnStateTestPacketConn{writes: make(chan []byte, 4)}
+	conn := newTurnListenerTestPacketConn()
 	client, err := turn.NewClient(&turn.ClientConfig{
 		Conn:           conn,
 		TURNServerAddr: "192.0.2.10:3478",
@@ -157,6 +216,15 @@ func TestTURNTransactionInterruptPreservesClientListener(t *testing.T) {
 		t.Fatal(err)
 	}
 	state.addClient("turn:relay.example:3478", client, conn)
+
+	if err := client.Listen(); err != nil {
+		t.Fatalf("start TURN listener: %v", err)
+	}
+	select {
+	case <-conn.readCalls:
+	case <-time.After(time.Second):
+		t.Fatal("TURN listener did not enter ReadFrom")
+	}
 
 	runTransaction := func() (<-chan error, []byte) {
 		t.Helper()
@@ -180,8 +248,8 @@ func TestTURNTransactionInterruptPreservesClientListener(t *testing.T) {
 		}
 	}
 
-	// A pending request must be interrupted without killing Client.Listen's
-	// control socket; the same Client must still complete a later transaction.
+	// Interrupt a pending transaction while the real Client.Listen read loop
+	// remains blocked in ReadFrom on the same control PacketConn.
 	firstDone, _ := runTransaction()
 	state.interruptClientTransactions()
 	select {
@@ -192,17 +260,14 @@ func TestTURNTransactionInterruptPreservesClientListener(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("interruptClientTransactions did not unblock pending transaction")
 	}
-	if conn.closed.Load() {
+	if conn.closedFlag.Load() {
 		t.Fatal("interruptClientTransactions closed the TURN control socket")
 	}
 
 	secondDone, request := runTransaction()
-	response := append([]byte(nil), request...)
-	response[0], response[1] = 0x01, 0x01 // Binding Success Response.
-	if _, err := client.HandleInbound(response, &net.UDPAddr{
-		IP: net.IPv4(192, 0, 2, 10), Port: 3478,
-	}); err != nil {
-		t.Fatalf("HandleInbound response: %v", err)
+	conn.reads <- turnListenerPacket{
+		payload: append([]byte{0x01, 0x01}, request[2:]...), // Binding Success Response.
+		from: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 3478},
 	}
 	select {
 	case err := <-secondDone:
@@ -210,12 +275,24 @@ func TestTURNTransactionInterruptPreservesClientListener(t *testing.T) {
 			t.Fatalf("transaction after interruption failed: %v", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("transaction after interruption did not complete")
+		t.Fatal("transaction after interruption did not complete through Client.Listen")
+	}
+
+	// A successful second transaction is not enough if the listener exited
+	// immediately afterwards; observe the next ReadFrom call before teardown.
+	select {
+	case <-conn.readCalls:
+	case <-time.After(time.Second):
+		t.Fatal("TURN listener did not continue after handling the second response")
 	}
 
 	state.closeAll()
+	select {
+	case <-conn.closed:
+	case <-time.After(time.Second):
+		t.Fatal("TURN control PacketConn was not closed during cleanup")
+	}
 }
-
 func TestNodeTURNStateIsIsolated(t *testing.T) {
 	a, b := newNodeTURNState(), newNodeTURNState()
 
