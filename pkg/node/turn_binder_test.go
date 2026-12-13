@@ -921,8 +921,8 @@ func TestRetireBootTURNServerClosesRelayBeforeControlSocket(t *testing.T) {
 	if !control.closed.Load() {
 		t.Fatal("control socket was not closed")
 	}
-	if addrs := getTURNRelayAddrs(); len(addrs) != 0 {
-		t.Fatalf("relay addresses after retirement = %v, want empty", addrs)
+	if addrs := getTURNRelayAddrs(); len(addrs) != 1 || addrs[0].String() != ma.String() {
+		t.Fatalf("relay addresses after retirement = %v, want stale address retained for listener reconciliation", addrs)
 	}
 	if _, ok := getTURNRelayConn(relayKey); ok {
 		t.Fatal("retired relay remained registered")
