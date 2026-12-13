@@ -424,6 +424,39 @@ func bootTURNRelayAddrsForServer(serverURL string) []multiaddr.Multiaddr {
 	return addrs
 }
 
+// retireBootTURNServer closes this server's relay sockets before its TURN
+// client/control socket, preserving the deallocation ordering on recovery.
+func retireBootTURNServer(serverURL string) {
+	var relays []net.PacketConn
+	removedKeys := make(map[string]bool)
+	turnRelayConns.Lock()
+	for key, owner := range turnRelayConns.owners {
+		if owner == serverURL {
+			if conn := turnRelayConns.m[key]; conn != nil {
+				relays = append(relays, conn)
+			}
+			delete(turnRelayConns.m, key)
+			delete(turnRelayConns.owners, key)
+			removedKeys[key] = true
+		}
+	}
+	turnRelayConns.Unlock()
+	for _, relay := range relays {
+		_ = relay.Close()
+	}
+	removeTURNClient(serverURL)
+
+	oldAddrs := getTURNRelayAddrs()
+	kept := make([]multiaddr.Multiaddr, 0, len(oldAddrs))
+	for _, ma := range oldAddrs {
+		key, ok := turnRelayAddrKey(ma)
+		if !ok || !removedKeys[key] {
+			kept = append(kept, ma)
+		}
+	}
+	setTURNRelayAddrs(kept)
+}
+
 func getTURNRelayConn(key string) (net.PacketConn, bool) {
 	turnRelayConns.RLock()
 	conn, ok := turnRelayConns.m[key]
