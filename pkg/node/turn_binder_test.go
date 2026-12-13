@@ -780,3 +780,59 @@ func TestInterruptPacketConnOnContextCanBeStopped(t *testing.T) {
 		t.Fatal("control socket closed after cancellation callback was stopped")
 	}
 }
+
+
+// Boot binder cleanup must keep the TURN control socket alive until the relay
+// connection has sent its allocation deallocation request.
+func TestBootTURNCleanupClosesRelaysBeforeControlSockets(t *testing.T) {
+	const server = "turn:cleanup.example:3478"
+
+	control := &turnStateTestPacketConn{}
+	client, err := turn.NewClient(&turn.ClientConfig{Conn: control})
+	if err != nil {
+		t.Fatalf("create TURN client: %v", err)
+	}
+
+	turnClients.Lock()
+	oldClients := turnClients.m
+	turnClients.m = map[string]*turn.Client{server: client}
+	turnClients.Unlock()
+
+	turnClientConns.Lock()
+	oldClientConns := turnClientConns.m
+	turnClientConns.m = map[string]net.PacketConn{server: control}
+	turnClientConns.Unlock()
+
+	turnRelayConns.Lock()
+	oldRelayConns := turnRelayConns.m
+	relay := &turnStateTestPacketConn{
+		onClose: func() {
+			if control.closed.Load() {
+				t.Error("TURN control socket closed before relay deallocation")
+			}
+		},
+	}
+	turnRelayConns.m = map[string]net.PacketConn{"198.51.100.20:50020": relay}
+	turnRelayConns.Unlock()
+
+	defer func() {
+		turnClients.Lock()
+		turnClients.m = oldClients
+		turnClients.Unlock()
+		turnClientConns.Lock()
+		turnClientConns.m = oldClientConns
+		turnClientConns.Unlock()
+		turnRelayConns.Lock()
+		turnRelayConns.m = oldRelayConns
+		turnRelayConns.Unlock()
+	}()
+
+	closeBootTURNResources()
+
+	if !relay.closed.Load() {
+		t.Fatal("boot cleanup did not close the TURN relay connection")
+	}
+	if !control.closed.Load() {
+		t.Fatal("boot cleanup did not close the TURN control socket")
+	}
+}

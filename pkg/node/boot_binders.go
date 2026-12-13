@@ -102,8 +102,7 @@ func StartBootTURNBinder(ctx context.Context, h host.Host, servers []string) {
 
 	go func() {
 		defer func() {
-			removeAllTURNClients()
-			removeAllTURNRelayConns()
+			closeBootTURNResources()
 			log.Debug("Boot TURN binder stopped")
 		}()
 
@@ -149,6 +148,13 @@ func StartBootTURNBinder(ctx context.Context, h host.Host, servers []string) {
 			}
 		}
 	}()
+}
+
+// closeBootTURNResources deallocates relay allocations before closing the
+// TURN clients and control sockets that carry their Refresh(LIFETIME=0) requests.
+func closeBootTURNResources() {
+	removeAllTURNRelayConns()
+	removeAllTURNClients()
 }
 
 // ── Standalone Bind Cycle Implementations ────────────────────────────────────
@@ -345,15 +351,16 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 
 	elapsed := time.Since(startTime)
 	if len(discovered) > 0 {
-		removeTURNClientsNotIn(successServers)
-
 		keepConnKeys := make(map[string]bool, len(discovered))
 		for _, ma := range discovered {
 			if addr, err := manet.ToNetAddr(ma); err == nil {
 				keepConnKeys[addr.String()] = true
 			}
 		}
+		// Deallocate obsolete relay allocations while their owning TURN
+		// clients and control sockets are still available.
 		removeTURNRelayConnsNotIn(keepConnKeys)
+		removeTURNClientsNotIn(successServers)
 
 		log.Info("Boot TURN relay addresses UPDATED: %v", discovered)
 		setTURNRelayAddrs(discovered)
