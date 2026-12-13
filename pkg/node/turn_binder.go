@@ -446,15 +446,9 @@ func retireBootTURNServer(serverURL string) {
 	}
 	removeTURNClient(serverURL)
 
-	oldAddrs := getTURNRelayAddrs()
-	kept := make([]multiaddr.Multiaddr, 0, len(oldAddrs))
-	for _, ma := range oldAddrs {
-		key, ok := turnRelayAddrKey(ma)
-		if !ok || !removedKeys[key] {
-			kept = append(kept, ma)
-		}
-	}
-	setTURNRelayAddrs(kept)
+	// Keep the published address snapshot until the binder reconciliation
+	// phase unregisters the corresponding stale listeners. Removing addresses
+	// here would hide those listeners from that cleanup pass.
 }
 
 func getTURNRelayConn(key string) (net.PacketConn, bool) {
