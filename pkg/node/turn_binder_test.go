@@ -805,6 +805,8 @@ func TestBootTURNCleanupClosesRelaysBeforeControlSockets(t *testing.T) {
 
 	turnRelayConns.Lock()
 	oldRelayConns := turnRelayConns.m
+	oldRelayOwners := turnRelayConns.owners
+	turnRelayConns.owners = make(map[string]string)
 	relay := &turnStateTestPacketConn{
 		onClose: func() {
 			if control.closed.Load() {
@@ -824,6 +826,7 @@ func TestBootTURNCleanupClosesRelaysBeforeControlSockets(t *testing.T) {
 		turnClientConns.Unlock()
 		turnRelayConns.Lock()
 		turnRelayConns.m = oldRelayConns
+		turnRelayConns.owners = oldRelayOwners
 		turnRelayConns.Unlock()
 	}()
 
@@ -859,6 +862,70 @@ func TestBootTURNRelayKeepConnKeysMatchRegisteredRelayKeys(t *testing.T) {
 		if !got[key] {
 			t.Errorf("keep keys %v missing registered relay key %q", got, key)
 		}
+	}
+}
+
+func TestRetireBootTURNServerClosesRelayBeforeControlSocket(t *testing.T) {
+	const server = "turn:retire.example:3478"
+	const relayKey = "198.51.100.40:50040"
+	control := &turnStateTestPacketConn{}
+	client, err := turn.NewClient(&turn.ClientConfig{Conn: control})
+	if err != nil {
+		t.Fatalf("create TURN client: %v", err)
+	}
+	relay := &turnStateTestPacketConn{
+		onClose: func() {
+			if control.closed.Load() {
+				t.Error("control socket closed before relay deallocation")
+			}
+		},
+	}
+	ma, err := multiaddr.NewMultiaddr("/ip4/198.51.100.40/udp/50040/quic-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	turnClients.Lock()
+	oldClients := turnClients.m
+	turnClients.m = map[string]*turn.Client{server: client}
+	turnClients.Unlock()
+	turnClientConns.Lock()
+	oldClientConns := turnClientConns.m
+	turnClientConns.m = map[string]net.PacketConn{server: control}
+	turnClientConns.Unlock()
+	turnRelayConns.Lock()
+	oldRelays, oldOwners := turnRelayConns.m, turnRelayConns.owners
+	turnRelayConns.m = map[string]net.PacketConn{relayKey: relay}
+	turnRelayConns.owners = map[string]string{relayKey: server}
+	turnRelayConns.Unlock()
+	oldAddrs := getTURNRelayAddrs()
+	setTURNRelayAddrs([]multiaddr.Multiaddr{ma})
+
+	defer func() {
+		turnClients.Lock()
+		turnClients.m = oldClients
+		turnClients.Unlock()
+		turnClientConns.Lock()
+		turnClientConns.m = oldClientConns
+		turnClientConns.Unlock()
+		turnRelayConns.Lock()
+		turnRelayConns.m, turnRelayConns.owners = oldRelays, oldOwners
+		turnRelayConns.Unlock()
+		setTURNRelayAddrs(oldAddrs)
+	}()
+
+	retireBootTURNServer(server)
+	if !relay.closed.Load() {
+		t.Fatal("relay connection was not closed")
+	}
+	if !control.closed.Load() {
+		t.Fatal("control socket was not closed")
+	}
+	if addrs := getTURNRelayAddrs(); len(addrs) != 0 {
+		t.Fatalf("relay addresses after retirement = %v, want empty", addrs)
+	}
+	if _, ok := getTURNRelayConn(relayKey); ok {
+		t.Fatal("retired relay remained registered")
 	}
 }
 
