@@ -836,3 +836,28 @@ func TestBootTURNCleanupClosesRelaysBeforeControlSockets(t *testing.T) {
 		t.Fatal("boot cleanup did not close the TURN control socket")
 	}
 }
+
+func TestBootTURNRelayKeepConnKeysMatchRegisteredRelayKeys(t *testing.T) {
+	addrs := []multiaddr.Multiaddr{}
+	for _, raw := range []string{
+		"/ip4/198.51.100.10/udp/50000/quic-v1",
+		"/ip6/2001:db8::10/udp/50001/quic-v1",
+	} {
+		ma, err := multiaddr.NewMultiaddr(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addrs = append(addrs, ma)
+	}
+
+	got := bootTURNRelayKeepConnKeys(addrs)
+	want := []string{"198.51.100.10:50000", "[2001:db8::10]:50001"}
+	if len(got) != len(want) {
+		t.Fatalf("keep keys = %v, want %v", got, want)
+	}
+	for _, key := range want {
+		if !got[key] {
+			t.Errorf("keep keys %v missing registered relay key %q", got, key)
+		}
+	}
+}

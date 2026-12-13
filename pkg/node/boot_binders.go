@@ -291,6 +291,19 @@ func bootSTUNBindOnce(ctx context.Context, servers []string) error {
 	return nil
 }
 
+// bootTURNRelayKeepConnKeys converts advertised relay multiaddrs to the same
+// host:port key used by addTURNRelayConn. TURN relay addresses include the
+// /quic-v1 transport suffix, which manet.ToNetAddr rejects.
+func bootTURNRelayKeepConnKeys(addrs []multiaddr.Multiaddr) map[string]bool {
+	keep := make(map[string]bool, len(addrs))
+	for _, ma := range addrs {
+		if key, ok := turnRelayAddrKey(ma); ok {
+			keep[key] = true
+		}
+	}
+	return keep
+}
+
 func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error {
 	if len(servers) == 0 {
 		return nil
@@ -351,12 +364,7 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 
 	elapsed := time.Since(startTime)
 	if len(discovered) > 0 {
-		keepConnKeys := make(map[string]bool, len(discovered))
-		for _, ma := range discovered {
-			if addr, err := manet.ToNetAddr(ma); err == nil {
-				keepConnKeys[addr.String()] = true
-			}
-		}
+		keepConnKeys := bootTURNRelayKeepConnKeys(discovered)
 		// Deallocate obsolete relay allocations while their owning TURN
 		// clients and control sockets are still available.
 		removeTURNRelayConnsNotIn(keepConnKeys)
