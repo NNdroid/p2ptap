@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
 )
@@ -155,6 +156,7 @@ func StartBootTURNBinder(ctx context.Context, h host.Host, servers []string) {
 func closeBootTURNResources() {
 	removeAllTURNRelayConns()
 	removeAllTURNClients()
+	turnRelayAddrs.Store(nil)
 }
 
 // ── Standalone Bind Cycle Implementations ────────────────────────────────────
@@ -323,6 +325,10 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 	var discovered []multiaddr.Multiaddr
 	var successes, failures int
 	successServers := make(map[string]bool)
+	configuredServers := make(map[string]bool, len(usable))
+	for _, server := range usable {
+		configuredServers[server] = true
+	}
 
 	for _, server := range usable {
 		select {
@@ -340,6 +346,19 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 			case <-ctx.Done():
 				return
 			default:
+			}
+
+			// Keep a healthy allocation instead of replacing its client/control
+			// socket every cycle. RelayConn.Close needs the old client alive to
+			// send Refresh(LIFETIME=0), so replacement must be a deliberate
+			// retire-then-allocate operation, never an incidental map overwrite.
+			if bootHasTURNAllocation(server) {
+				mu.Lock()
+				successes++
+				discovered = append(discovered, bootTURNRelayAddrsForServer(server)...)
+				successServers[server] = true
+				mu.Unlock()
+				return
 			}
 
 			allocationCtx, allocCancel := context.WithTimeout(ctx, 30*time.Second)
@@ -363,25 +382,58 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 	wg.Wait()
 
 	elapsed := time.Since(startTime)
-	if len(discovered) > 0 {
-		keepConnKeys := bootTURNRelayKeepConnKeys(discovered)
-		// Deallocate obsolete relay allocations while their owning TURN
-		// clients and control sockets are still available.
-		removeTURNRelayConnsNotIn(keepConnKeys)
-		removeTURNClientsNotIn(successServers)
+	oldAddrs := getTURNRelayAddrs()
+	newAddrs := append([]multiaddr.Multiaddr(nil), discovered...)
+	newSet := make(map[string]bool, len(newAddrs))
+	for _, ma := range newAddrs {
+		newSet[ma.String()] = true
+	}
 
-		log.Info("Boot TURN relay addresses UPDATED: %v", discovered)
-		setTURNRelayAddrs(discovered)
-
-		for _, ma := range discovered {
-			if err := h.Network().Listen(ma); err != nil {
-				log.Warn("Boot TURN: failed to listen on relay addr %s: %v", ma, err)
-			} else {
-				log.Debug("Boot TURN: listening on relay addr %s", ma)
-			}
+	// A transient failure on one TURN server must not retire its still-live
+	// allocation merely because another configured server succeeded. Retain
+	// only allocations whose client, control socket and relay are all present.
+	var staleListeners []multiaddr.Multiaddr
+	for _, ma := range oldAddrs {
+		if newSet[ma.String()] {
+			continue
 		}
+		key, ok := turnRelayAddrKey(ma)
+		if !ok {
+			staleListeners = append(staleListeners, ma)
+			continue
+		}
+		owner, owned := getTURNRelayOwner(key)
+		if owned && configuredServers[owner] && !successServers[owner] && bootHasTURNAllocation(owner) {
+			newAddrs = append(newAddrs, ma)
+			newSet[ma.String()] = true
+			continue
+		}
+		staleListeners = append(staleListeners, ma)
+	}
+
+	// Register newly discovered listeners before retiring stale ones, so a
+	// successful reallocation does not introduce an avoidable reachability gap.
+	for _, ma := range discovered {
+		if err := h.Network().Listen(ma); err != nil {
+			log.Warn("Boot TURN: failed to listen on relay addr %s: %v", ma, err)
+		} else {
+			log.Debug("Boot TURN: listening on relay addr %s", ma)
+		}
+	}
+
+	keepConnKeys := bootTURNRelayKeepConnKeys(newAddrs)
+	// RelayConn.Close must run while its owning client and control socket are
+	// still available. Only then close obsolete clients and unregister listeners.
+	removeTURNRelayConnsNotIn(keepConnKeys)
+	removeTURNClientsNotIn(configuredServers)
+	closeBootTURNListeners(h, staleListeners)
+
+	if len(newAddrs) > 0 {
+		log.Info("Boot TURN relay addresses UPDATED: %v", newAddrs)
+		setTURNRelayAddrs(newAddrs)
 	} else if failures > 0 {
 		log.Debug("Boot TURN bind cycle: all %d server(s) failed", failures)
+		setTURNRelayAddrs(nil)
 	}
 
 	log.Debug("Boot TURN bind cycle completed in %v: %d success, %d failure(s)", elapsed, successes, failures)
@@ -389,6 +441,21 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 		return fmt.Errorf("all %d TURN server(s) failed", len(usable))
 	}
 	return nil
+}
+
+// closeBootTURNListeners unregisters stale TURN listeners without touching
+// already accepted connections. The boot host uses the same swarm listener
+// lifecycle as regular Nodes.
+func closeBootTURNListeners(h host.Host, addrs []multiaddr.Multiaddr) {
+	if h == nil || len(addrs) == 0 {
+		return
+	}
+	s, ok := h.Network().(*swarm.Swarm)
+	if !ok {
+		log.Warn("Boot TURN: host network is not *swarm.Swarm; cannot close stale relay listeners")
+		return
+	}
+	s.ListenClose(addrs...)
 }
 
 // bootAllocateTURNRelay allocates a single TURN relay port, matching the
@@ -403,7 +470,7 @@ func bootAllocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.M
 		return nil, err
 	}
 	addTURNClient(serverURL, allocation.client, allocation.controlConn)
-	addTURNRelayConn(allocation.relayAddr, allocation.relay)
+	addTURNRelayConn(allocation.relayAddr, serverURL, allocation.relay)
 	return []multiaddr.Multiaddr{allocation.multiaddr}, nil
 }
 
