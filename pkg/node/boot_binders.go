@@ -405,7 +405,7 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 		}
 	}
 	var staleListeners []multiaddr.Multiaddr
-	newAddrs, staleListeners = bootTURNMergeRetainedAddrs(discovered, oldAddrs, owners, configuredServers, successServers, liveOwners)
+	reconciledAddrs, staleListeners := bootTURNMergeRetainedAddrs(discovered, oldAddrs, owners, configuredServers, successServers, liveOwners)
 
 	// Register newly discovered listeners before retiring stale ones, so a
 	// successful reallocation does not introduce an avoidable reachability gap.
@@ -417,16 +417,16 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 		}
 	}
 
-	keepConnKeys := bootTURNRelayKeepConnKeys(newAddrs)
+	keepConnKeys := bootTURNRelayKeepConnKeys(reconciledAddrs)
 	// RelayConn.Close must run while its owning client and control socket are
 	// still available. Only then close obsolete clients and unregister listeners.
 	removeTURNRelayConnsNotIn(keepConnKeys)
 	removeTURNClientsNotIn(configuredServers)
 	closeBootTURNListeners(h, staleListeners)
 
-	if len(newAddrs) > 0 {
-		log.Info("Boot TURN relay addresses UPDATED: %v", newAddrs)
-		setTURNRelayAddrs(newAddrs)
+	if len(reconciledAddrs) > 0 {
+		log.Info("Boot TURN relay addresses UPDATED: %v", reconciledAddrs)
+		setTURNRelayAddrs(reconciledAddrs)
 	} else if failures > 0 {
 		log.Debug("Boot TURN bind cycle: all %d server(s) failed", failures)
 		setTURNRelayAddrs(nil)
