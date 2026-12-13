@@ -428,7 +428,6 @@ func bootTURNRelayAddrsForServer(serverURL string) []multiaddr.Multiaddr {
 // client/control socket, preserving the deallocation ordering on recovery.
 func retireBootTURNServer(serverURL string) {
 	var relays []net.PacketConn
-	removedKeys := make(map[string]bool)
 	turnRelayConns.Lock()
 	for key, owner := range turnRelayConns.owners {
 		if owner == serverURL {
@@ -437,7 +436,6 @@ func retireBootTURNServer(serverURL string) {
 			}
 			delete(turnRelayConns.m, key)
 			delete(turnRelayConns.owners, key)
-			removedKeys[key] = true
 		}
 	}
 	turnRelayConns.Unlock()
