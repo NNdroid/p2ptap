@@ -368,17 +368,60 @@ func getTURNRelayAddrs() []multiaddr.Multiaddr {
 // turnRelayConns maps relay address strings to their PacketConn.
 var turnRelayConns = struct {
 	sync.RWMutex
-	m map[string]net.PacketConn
-}{m: make(map[string]net.PacketConn)}
+	m      map[string]net.PacketConn
+	owners map[string]string
+}{m: make(map[string]net.PacketConn), owners: make(map[string]string)}
 
-func addTURNRelayConn(key string, conn net.PacketConn) {
+func addTURNRelayConn(key, owner string, conn net.PacketConn) {
 	turnRelayConns.Lock()
 	old := turnRelayConns.m[key]
 	turnRelayConns.m[key] = conn
+	turnRelayConns.owners[key] = owner
 	turnRelayConns.Unlock()
 	if old != nil && old != conn {
 		_ = old.Close()
 	}
+}
+
+func getTURNRelayOwner(key string) (string, bool) {
+	turnRelayConns.RLock()
+	owner, ok := turnRelayConns.owners[key]
+	turnRelayConns.RUnlock()
+	return owner, ok
+}
+
+func bootHasTURNAllocation(serverURL string) bool {
+	if _, ok := getTURNClient(serverURL); !ok {
+		return false
+	}
+	turnClientConns.RLock()
+	conn := turnClientConns.m[serverURL]
+	turnClientConns.RUnlock()
+	if conn == nil {
+		return false
+	}
+	turnRelayConns.RLock()
+	defer turnRelayConns.RUnlock()
+	for key, owner := range turnRelayConns.owners {
+		if owner == serverURL && turnRelayConns.m[key] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func bootTURNRelayAddrsForServer(serverURL string) []multiaddr.Multiaddr {
+	var addrs []multiaddr.Multiaddr
+	for _, ma := range getTURNRelayAddrs() {
+		key, ok := turnRelayAddrKey(ma)
+		if !ok {
+			continue
+		}
+		if owner, owned := getTURNRelayOwner(key); owned && owner == serverURL {
+			addrs = append(addrs, ma)
+		}
+	}
+	return addrs
 }
 
 func getTURNRelayConn(key string) (net.PacketConn, bool) {
@@ -397,6 +440,7 @@ func GetTURNRelayConn(key string) (net.PacketConn, bool) {
 func removeTURNRelayConn(key string) {
 	turnRelayConns.Lock()
 	delete(turnRelayConns.m, key)
+	delete(turnRelayConns.owners, key)
 	turnRelayConns.Unlock()
 }
 
@@ -405,6 +449,7 @@ func removeAllTURNRelayConns() {
 	for k, conn := range turnRelayConns.m {
 		conn.Close()
 		delete(turnRelayConns.m, k)
+		delete(turnRelayConns.owners, k)
 	}
 	turnRelayConns.Unlock()
 }
@@ -528,6 +573,7 @@ func removeTURNRelayConnsNotIn(keepKeys map[string]bool) {
 		if !keepKeys[key] {
 			conn.Close()
 			delete(turnRelayConns.m, key)
+			delete(turnRelayConns.owners, key)
 		}
 	}
 	turnRelayConns.Unlock()
