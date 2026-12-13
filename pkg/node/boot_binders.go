@@ -388,11 +388,6 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 
 	elapsed := time.Since(startTime)
 	oldAddrs := getTURNRelayAddrs()
-	newAddrs := append([]multiaddr.Multiaddr(nil), discovered...)
-	newSet := make(map[string]bool, len(newAddrs))
-	for _, ma := range newAddrs {
-		newSet[ma.String()] = true
-	}
 
 	// A transient failure on one TURN server must not retire its still-live
 	// allocation merely because another configured server succeeded. Retain
@@ -411,9 +406,6 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 	}
 	var staleListeners []multiaddr.Multiaddr
 	newAddrs, staleListeners = bootTURNMergeRetainedAddrs(discovered, oldAddrs, owners, configuredServers, successServers, liveOwners)
-	for _, ma := range newAddrs {
-		newSet[ma.String()] = true
-	}
 
 	// Register newly discovered listeners before retiring stale ones, so a
 	// successful reallocation does not introduce an avoidable reachability gap.
@@ -447,9 +439,6 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 	return nil
 }
 
-// closeBootTURNListeners unregisters stale TURN listeners without touching
-// already accepted connections. The boot host uses the same swarm listener
-// lifecycle as regular Nodes.
 // bootTURNMergeRetainedAddrs preserves a previous relay only when its owner is
 // still configured, did not succeed this cycle, and still has a complete live
 // allocation. All other previous addresses are returned for listener removal.
@@ -475,6 +464,9 @@ func bootTURNMergeRetainedAddrs(discovered, previous []multiaddr.Multiaddr, owne
 	return kept, stale
 }
 
+// closeBootTURNListeners unregisters stale TURN listeners without touching
+// already accepted connections. The boot host uses the same swarm listener
+// lifecycle as regular Nodes.
 func closeBootTURNListeners(h host.Host, addrs []multiaddr.Multiaddr) {
 	if h == nil || len(addrs) == 0 {
 		return
