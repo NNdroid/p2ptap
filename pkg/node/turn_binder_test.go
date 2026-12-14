@@ -805,6 +805,8 @@ func TestBootTURNCleanupClosesRelaysBeforeControlSockets(t *testing.T) {
 
 	turnRelayConns.Lock()
 	oldRelayConns := turnRelayConns.m
+	oldRelayOwners := turnRelayConns.owners
+	turnRelayConns.owners = make(map[string]string)
 	relay := &turnStateTestPacketConn{
 		onClose: func() {
 			if control.closed.Load() {
@@ -824,6 +826,7 @@ func TestBootTURNCleanupClosesRelaysBeforeControlSockets(t *testing.T) {
 		turnClientConns.Unlock()
 		turnRelayConns.Lock()
 		turnRelayConns.m = oldRelayConns
+		turnRelayConns.owners = oldRelayOwners
 		turnRelayConns.Unlock()
 	}()
 
@@ -859,5 +862,112 @@ func TestBootTURNRelayKeepConnKeysMatchRegisteredRelayKeys(t *testing.T) {
 		if !got[key] {
 			t.Errorf("keep keys %v missing registered relay key %q", got, key)
 		}
+	}
+}
+
+func TestRetireBootTURNServerClosesRelayBeforeControlSocket(t *testing.T) {
+	const server = "turn:retire.example:3478"
+	const relayKey = "198.51.100.40:50040"
+	control := &turnStateTestPacketConn{}
+	client, err := turn.NewClient(&turn.ClientConfig{Conn: control})
+	if err != nil {
+		t.Fatalf("create TURN client: %v", err)
+	}
+	relay := &turnStateTestPacketConn{
+		onClose: func() {
+			if control.closed.Load() {
+				t.Error("control socket closed before relay deallocation")
+			}
+		},
+	}
+	ma, err := multiaddr.NewMultiaddr("/ip4/198.51.100.40/udp/50040/quic-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	turnClients.Lock()
+	oldClients := turnClients.m
+	turnClients.m = map[string]*turn.Client{server: client}
+	turnClients.Unlock()
+	turnClientConns.Lock()
+	oldClientConns := turnClientConns.m
+	turnClientConns.m = map[string]net.PacketConn{server: control}
+	turnClientConns.Unlock()
+	turnRelayConns.Lock()
+	oldRelays, oldOwners := turnRelayConns.m, turnRelayConns.owners
+	turnRelayConns.m = map[string]net.PacketConn{relayKey: relay}
+	turnRelayConns.owners = map[string]string{relayKey: server}
+	turnRelayConns.Unlock()
+	oldAddrs := getTURNRelayAddrs()
+	setTURNRelayAddrs([]multiaddr.Multiaddr{ma})
+
+	defer func() {
+		turnClients.Lock()
+		turnClients.m = oldClients
+		turnClients.Unlock()
+		turnClientConns.Lock()
+		turnClientConns.m = oldClientConns
+		turnClientConns.Unlock()
+		turnRelayConns.Lock()
+		turnRelayConns.m, turnRelayConns.owners = oldRelays, oldOwners
+		turnRelayConns.Unlock()
+		setTURNRelayAddrs(oldAddrs)
+	}()
+
+	retireBootTURNServer(server)
+	if !relay.closed.Load() {
+		t.Fatal("relay connection was not closed")
+	}
+	if !control.closed.Load() {
+		t.Fatal("control socket was not closed")
+	}
+	if addrs := getTURNRelayAddrs(); len(addrs) != 1 || addrs[0].String() != ma.String() {
+		t.Fatalf("relay addresses after retirement = %v, want stale address retained for listener reconciliation", addrs)
+	}
+	if _, ok := getTURNRelayConn(relayKey); ok {
+		t.Fatal("retired relay remained registered")
+	}
+}
+
+func TestBootTURNMergeRetainedAddrsKeepsOnlyLiveConfiguredFailedOwners(t *testing.T) {
+	parse := func(raw string) multiaddr.Multiaddr {
+		t.Helper()
+		ma, err := multiaddr.NewMultiaddr(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ma
+	}
+	healthyFailed := parse("/ip4/198.51.100.20/udp/50020/quic-v1")
+	removedServer := parse("/ip4/198.51.100.21/udp/50021/quic-v1")
+	failedWithoutClient := parse("/ip4/198.51.100.22/udp/50022/quic-v1")
+	newRelay := parse("/ip4/198.51.100.30/udp/50030/quic-v1")
+	previous := []multiaddr.Multiaddr{healthyFailed, removedServer, failedWithoutClient}
+	owners := map[string]string{
+		"198.51.100.20:50020": "turn:healthy-failed.example:3478",
+		"198.51.100.21:50021": "turn:removed.example:3478",
+		"198.51.100.22:50022": "turn:incomplete.example:3478",
+	}
+	configured := map[string]bool{
+		"turn:healthy-failed.example:3478": true,
+		"turn:incomplete.example:3478": true,
+		"turn:new.example:3478": true,
+	}
+	succeeded := map[string]bool{"turn:new.example:3478": true}
+	live := map[string]bool{"turn:healthy-failed.example:3478": true}
+
+	kept, stale := bootTURNMergeRetainedAddrs([]multiaddr.Multiaddr{newRelay}, previous, owners, configured, succeeded, live)
+	if len(kept) != 2 || kept[0].String() != newRelay.String() || kept[1].String() != healthyFailed.String() {
+		t.Fatalf("kept = %v, want new relay plus healthy failed owner's previous relay", kept)
+	}
+	if len(stale) != 2 {
+		t.Fatalf("stale = %v, want removed-owner and incomplete-allocation relays", stale)
+	}
+	staleSet := map[string]bool{}
+	for _, ma := range stale {
+		staleSet[ma.String()] = true
+	}
+	if !staleSet[removedServer.String()] || !staleSet[failedWithoutClient.String()] {
+		t.Fatalf("stale = %v, missing obsolete relays", stale)
 	}
 }
