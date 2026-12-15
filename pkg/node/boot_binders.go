@@ -11,6 +11,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
+	"github.com/pion/turn/v4"
 )
 
 // ── Exported Getters ─────────────────────────────────────────────────────────
@@ -121,13 +122,7 @@ func StartBootTURNBinder(ctx context.Context, h host.Host, servers []string) {
 		permTicker := time.NewTicker(60 * time.Second)
 		defer permTicker.Stop()
 
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
+		bind := func() {
 			// Same rule as the client TURN binder: the NAT verdict is advisory.
 			// A boot server that configures TURN is explicitly asking for relay
 			// endpoints, so a single server-reflexive classification must neither
@@ -139,17 +134,25 @@ func StartBootTURNBinder(ctx context.Context, h host.Host, servers []string) {
 			if err := bootTURNBindOnce(ctx, h, servers); err != nil {
 				log.Warn("Boot TURN bind cycle failed: %v", err)
 			}
+		}
+		bind()
 
+		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-permTicker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				if bootRefreshTURNPermissions(h) {
-					if err := bootTURNBindOnce(ctx, h, servers); err != nil {
-						log.Warn("Boot TURN rebind after permission failures failed: %v", err)
+					if ctx.Err() != nil {
+						return
 					}
+					bind()
 				}
 			case <-ticker.C:
+				bind()
 			}
 		}
 	}()
@@ -555,24 +558,32 @@ func bootRefreshTURNPermissions(h host.Host) bool {
 		return false
 	}
 
-	var retireServers []string
+	type clientEntry struct {
+		serverURL string
+		client    *turn.Client
+	}
 	turnClients.RLock()
+	clients := make([]clientEntry, 0, len(turnClients.m))
 	for serverURL, client := range turnClients.m {
-		if client == nil {
-			continue
+		if client != nil {
+			clients = append(clients, clientEntry{serverURL: serverURL, client: client})
 		}
-		err := client.CreatePermission(peerAddrs...)
-			if err != nil {
-				log.Warn("Boot TURN: permission refresh failed for %s: %v", serverURL, err)
-				if recordBootTURNPermissionRefresh(serverURL, err) {
-					retireServers = append(retireServers, serverURL)
-				}
-			} else {
-				log.Debug("Boot TURN: permissions refreshed for %s (%d peer address(es))", serverURL, len(peerAddrs))
-				recordBootTURNPermissionRefresh(serverURL, nil)
-			}
 	}
 	turnClients.RUnlock()
+
+	var retireServers []string
+	for _, entry := range clients {
+		err := entry.client.CreatePermission(peerAddrs...)
+		if err != nil {
+			log.Warn("Boot TURN: permission refresh failed for %s: %v", entry.serverURL, err)
+			if recordBootTURNPermissionRefresh(entry.serverURL, err) {
+				retireServers = append(retireServers, entry.serverURL)
+			}
+		} else {
+			log.Debug("Boot TURN: permissions refreshed for %s (%d peer address(es))", entry.serverURL, len(peerAddrs))
+			recordBootTURNPermissionRefresh(entry.serverURL, nil)
+		}
+	}
 
 	for _, serverURL := range retireServers {
 		log.Warn("Boot TURN: server %s failed %d consecutive permission refreshes; retiring its allocation", serverURL, bootTURNPermissionFailureThreshold)
