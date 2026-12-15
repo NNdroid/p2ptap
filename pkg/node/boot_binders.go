@@ -11,6 +11,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
+	"github.com/pion/turn/v4"
 )
 
 // ── Exported Getters ─────────────────────────────────────────────────────────
@@ -103,7 +104,7 @@ func StartBootTURNBinder(ctx context.Context, h host.Host, servers []string) {
 
 	go func() {
 		defer func() {
-			closeBootTURNResources()
+			closeBootTURNResources(h)
 			log.Debug("Boot TURN binder stopped")
 		}()
 
@@ -121,13 +122,7 @@ func StartBootTURNBinder(ctx context.Context, h host.Host, servers []string) {
 		permTicker := time.NewTicker(60 * time.Second)
 		defer permTicker.Stop()
 
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
+		bind := func() {
 			// Same rule as the client TURN binder: the NAT verdict is advisory.
 			// A boot server that configures TURN is explicitly asking for relay
 			// endpoints, so a single server-reflexive classification must neither
@@ -139,21 +134,35 @@ func StartBootTURNBinder(ctx context.Context, h host.Host, servers []string) {
 			if err := bootTURNBindOnce(ctx, h, servers); err != nil {
 				log.Warn("Boot TURN bind cycle failed: %v", err)
 			}
+		}
+		bind()
 
+		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-permTicker.C:
-				bootRefreshTURNPermissions(h)
+				if ctx.Err() != nil {
+					return
+				}
+				if bootRefreshTURNPermissions(h) {
+					if ctx.Err() != nil {
+						return
+					}
+					bind()
+				}
 			case <-ticker.C:
+				bind()
 			}
 		}
 	}()
 }
 
-// closeBootTURNResources deallocates relay allocations before closing the
-// TURN clients and control sockets that carry their Refresh(LIFETIME=0) requests.
-func closeBootTURNResources() {
+// closeBootTURNResources unregisters relay listeners before closing their shared
+// PacketConns. RelayConn.Close then sends Refresh(LIFETIME=0) while the owning
+// TURN client and control socket are still available.
+func closeBootTURNResources(h host.Host) {
+	closeBootTURNListeners(h, getTURNRelayAddrs())
 	removeAllTURNRelayConns()
 	removeAllTURNClients()
 	turnRelayAddrs.Store(nil)
@@ -364,7 +373,7 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 			// Remove an incomplete/stale allocation as a unit before trying
 			// to replace it. A RelayConn must be closed while its own client
 			// and control socket are still alive.
-			retireBootTURNServer(server)
+			retireBootTURNServer(h, server)
 
 			allocationCtx, allocCancel := context.WithTimeout(ctx, 30*time.Second)
 			defer allocCancel()
@@ -418,11 +427,12 @@ func bootTURNBindOnce(ctx context.Context, h host.Host, servers []string) error 
 	}
 
 	keepConnKeys := bootTURNRelayKeepConnKeys(reconciledAddrs)
-	// RelayConn.Close must run while its owning client and control socket are
-	// still available. Only then close obsolete clients and unregister listeners.
+	// Unregister stale listeners before closing their shared relay PacketConns.
+	// RelayConn.Close must then run while its owning client/control socket is
+	// still available so the allocation deallocation request can be sent.
+	closeBootTURNListeners(h, staleListeners)
 	removeTURNRelayConnsNotIn(keepConnKeys)
 	removeTURNClientsNotIn(configuredServers)
-	closeBootTURNListeners(h, staleListeners)
 
 	if len(reconciledAddrs) > 0 {
 		log.Info("Boot TURN relay addresses UPDATED: %v", reconciledAddrs)
@@ -492,11 +502,47 @@ func bootAllocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.M
 	}
 	addTURNClient(serverURL, allocation.client, allocation.controlConn)
 	addTURNRelayConn(allocation.relayAddr, serverURL, allocation.relay)
+	clearBootTURNPermissionFailures(serverURL)
 	return []multiaddr.Multiaddr{allocation.multiaddr}, nil
 }
 
+// bootTURNPermissionFailures tracks consecutive permission refresh failures per server.
+var bootTURNPermissionFailures = struct {
+	sync.Mutex
+	m map[string]int
+}{m: make(map[string]int)}
+
+const bootTURNPermissionFailureThreshold = 3
+
+// recordBootTURNPermissionRefresh tracks consecutive permission failures per
+// server. A successful refresh resets that server's failure streak.
+func recordBootTURNPermissionRefresh(serverURL string, refreshErr error) bool {
+	if serverURL == "" {
+		return false
+	}
+	bootTURNPermissionFailures.Lock()
+	defer bootTURNPermissionFailures.Unlock()
+	if refreshErr == nil {
+		delete(bootTURNPermissionFailures.m, serverURL)
+		return false
+	}
+	bootTURNPermissionFailures.m[serverURL]++
+	return bootTURNPermissionFailures.m[serverURL] >= bootTURNPermissionFailureThreshold
+}
+
+func clearBootTURNPermissionFailures(serverURL string) {
+	bootTURNPermissionFailures.Lock()
+	delete(bootTURNPermissionFailures.m, serverURL)
+	bootTURNPermissionFailures.Unlock()
+}
+
 // bootRefreshTURNPermissions creates TURN permissions for all connected peers.
-func bootRefreshTURNPermissions(h host.Host) {
+// Three consecutive failures retire only the affected server, after which the
+// caller immediately runs a bind cycle to replace its allocation.
+func bootRefreshTURNPermissions(h host.Host) bool {
+	if h == nil {
+		return false
+	}
 	var peerAddrs []net.Addr
 	for _, pid := range h.Network().Peers() {
 		for _, ma := range h.Peerstore().Addrs(pid) {
@@ -509,15 +555,39 @@ func bootRefreshTURNPermissions(h host.Host) {
 	}
 
 	if len(peerAddrs) == 0 {
-		return
+		return false
 	}
 
+	type clientEntry struct {
+		serverURL string
+		client    *turn.Client
+	}
 	turnClients.RLock()
-	defer turnClients.RUnlock()
-
+	clients := make([]clientEntry, 0, len(turnClients.m))
 	for serverURL, client := range turnClients.m {
-		if err := client.CreatePermission(peerAddrs...); err != nil {
-			log.Debug("Boot TURN: permission refresh failed for %s: %v", serverURL, err)
+		if client != nil {
+			clients = append(clients, clientEntry{serverURL: serverURL, client: client})
 		}
 	}
+	turnClients.RUnlock()
+
+	var retireServers []string
+	for _, entry := range clients {
+		err := entry.client.CreatePermission(peerAddrs...)
+		if err != nil {
+			log.Warn("Boot TURN: permission refresh failed for %s: %v", entry.serverURL, err)
+			if recordBootTURNPermissionRefresh(entry.serverURL, err) {
+				retireServers = append(retireServers, entry.serverURL)
+			}
+		} else {
+			log.Debug("Boot TURN: permissions refreshed for %s (%d peer address(es))", entry.serverURL, len(peerAddrs))
+			recordBootTURNPermissionRefresh(entry.serverURL, nil)
+		}
+	}
+
+	for _, serverURL := range retireServers {
+		log.Warn("Boot TURN: server %s failed %d consecutive permission refreshes; retiring its allocation", serverURL, bootTURNPermissionFailureThreshold)
+		retireBootTURNServer(h, serverURL)
+	}
+	return len(retireServers) > 0
 }

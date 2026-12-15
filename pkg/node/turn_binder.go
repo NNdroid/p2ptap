@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
@@ -426,7 +427,10 @@ func bootTURNRelayAddrsForServer(serverURL string) []multiaddr.Multiaddr {
 
 // retireBootTURNServer closes this server's relay sockets before its TURN
 // client/control socket, preserving the deallocation ordering on recovery.
-func retireBootTURNServer(serverURL string) {
+func retireBootTURNServer(h host.Host, serverURL string) {
+	// Stop QUIC accept loops before closing their shared relay PacketConns.
+	closeBootTURNListeners(h, bootTURNRelayAddrsForServer(serverURL))
+	clearBootTURNPermissionFailures(serverURL)
 	var relays []net.PacketConn
 	turnRelayConns.Lock()
 	for key, owner := range turnRelayConns.owners {
