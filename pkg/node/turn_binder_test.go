@@ -962,10 +962,10 @@ func TestBootTURNPermissionRefreshFailureThreshold(t *testing.T) {
 
 func TestRetireBootTURNServerUnregistersListenerBeforeClosingRelayConn(t *testing.T) {
 	const server = "turn:listener-order.example:3478"
-	const relayKey = "127.0.0.1:50041"
 
 	port := freeUDPPort(t)
 	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	relayKey := addr.String()
 	listenAddr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", port))
 	if err != nil {
 		t.Fatal(err)
