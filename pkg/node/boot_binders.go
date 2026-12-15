@@ -499,6 +499,7 @@ func bootAllocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.M
 	}
 	addTURNClient(serverURL, allocation.client, allocation.controlConn)
 	addTURNRelayConn(allocation.relayAddr, serverURL, allocation.relay)
+	clearBootTURNPermissionFailures(serverURL)
 	return []multiaddr.Multiaddr{allocation.multiaddr}, nil
 }
 
