@@ -430,6 +430,7 @@ func bootTURNRelayAddrsForServer(serverURL string) []multiaddr.Multiaddr {
 func retireBootTURNServer(h host.Host, serverURL string) {
 	// Stop QUIC accept loops before closing their shared relay PacketConns.
 	closeBootTURNListeners(h, bootTURNRelayAddrsForServer(serverURL))
+	clearBootTURNPermissionFailures(serverURL)
 	var relays []net.PacketConn
 	turnRelayConns.Lock()
 	for key, owner := range turnRelayConns.owners {
