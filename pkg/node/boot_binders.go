@@ -503,7 +503,7 @@ func bootAllocateTURNRelay(ctx context.Context, serverURL string) ([]multiaddr.M
 	return []multiaddr.Multiaddr{allocation.multiaddr}, nil
 }
 
-// bootRefreshTURNPermissions creates TURN permissions for all connected peers.
+// bootTURNPermissionFailures tracks consecutive permission refresh failures per server.
 var bootTURNPermissionFailures = struct {
 	sync.Mutex
 	m map[string]int
