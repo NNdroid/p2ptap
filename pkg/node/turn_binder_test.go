@@ -834,7 +834,7 @@ func TestBootTURNCleanupClosesRelaysBeforeControlSockets(t *testing.T) {
 		turnRelayConns.Unlock()
 	}()
 
-	closeBootTURNResources()
+	closeBootTURNResources(nil)
 
 	if !relay.closed.Load() {
 		t.Fatal("boot cleanup did not close the TURN relay connection")
@@ -918,7 +918,7 @@ func TestRetireBootTURNServerClosesRelayBeforeControlSocket(t *testing.T) {
 		setTURNRelayAddrs(oldAddrs)
 	}()
 
-	retireBootTURNServer(server)
+	retireBootTURNServer(nil, server)
 	if !relay.closed.Load() {
 		t.Fatal("relay connection was not closed")
 	}
@@ -930,6 +930,116 @@ func TestRetireBootTURNServerClosesRelayBeforeControlSocket(t *testing.T) {
 	}
 	if _, ok := getTURNRelayConn(relayKey); ok {
 		t.Fatal("retired relay remained registered")
+	}
+}
+
+func TestBootTURNPermissionRefreshFailureThreshold(t *testing.T) {
+	const server = "turn:permission.example:3478"
+	clearBootTURNPermissionFailures(server)
+	defer clearBootTURNPermissionFailures(server)
+
+	refreshErr := errors.New("CreatePermission failed")
+	for attempt := 1; attempt < bootTURNPermissionFailureThreshold; attempt++ {
+		if recordBootTURNPermissionRefresh(server, refreshErr) {
+			t.Fatalf("attempt %d unexpectedly reached the retirement threshold", attempt)
+		}
+	}
+	if !recordBootTURNPermissionRefresh(server, refreshErr) {
+		t.Fatal("third consecutive failure did not reach the retirement threshold")
+	}
+	if recordBootTURNPermissionRefresh(server, nil) {
+		t.Fatal("successful refresh unexpectedly requested retirement")
+	}
+	for attempt := 1; attempt < bootTURNPermissionFailureThreshold; attempt++ {
+		if recordBootTURNPermissionRefresh(server, refreshErr) {
+			t.Fatalf("failure streak was not reset by success (attempt %d)", attempt)
+		}
+	}
+	if !recordBootTURNPermissionRefresh(server, refreshErr) {
+		t.Fatal("third failure after reset did not reach the retirement threshold")
+	}
+}
+
+func TestRetireBootTURNServerUnregistersListenerBeforeClosingRelayConn(t *testing.T) {
+	const server = "turn:listener-order.example:3478"
+	const relayKey = "127.0.0.1:50041"
+
+	port := freeUDPPort(t)
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	listenAddr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := &turnListenerOrderPacketConn{addr: addr, closed: make(chan struct{})}
+	var h host.Host
+	closeSawListenerRemoved := make(chan bool, 1)
+	relay.onClose = func() {
+		for _, current := range h.Network().ListenAddresses() {
+			if current.Equal(listenAddr) {
+				closeSawListenerRemoved <- false
+				return
+			}
+		}
+		closeSawListenerRemoved <- true
+	}
+	h, err = libp2p.New(
+		QUICReuseOption(func(string, *net.UDPAddr) (net.PacketConn, error) {
+			return relay, nil
+		}),
+		libp2p.Transport(quictransport.NewTransport),
+		libp2p.ListenAddrs(listenAddr),
+	)
+	if err != nil {
+		t.Fatalf("create QUIC host: %v", err)
+	}
+	defer h.Close()
+
+	control := &turnStateTestPacketConn{}
+	client, err := turn.NewClient(&turn.ClientConfig{Conn: control})
+	if err != nil {
+		t.Fatalf("create TURN client: %v", err)
+	}
+
+	turnClients.Lock()
+	oldClients := turnClients.m
+	turnClients.m = map[string]*turn.Client{server: client}
+	turnClients.Unlock()
+	turnClientConns.Lock()
+	oldClientConns := turnClientConns.m
+	turnClientConns.m = map[string]net.PacketConn{server: control}
+	turnClientConns.Unlock()
+	turnRelayConns.Lock()
+	oldRelays, oldOwners := turnRelayConns.m, turnRelayConns.owners
+	turnRelayConns.m = map[string]net.PacketConn{relayKey: relay}
+	turnRelayConns.owners = map[string]string{relayKey: server}
+	turnRelayConns.Unlock()
+	oldAddrs := getTURNRelayAddrs()
+	setTURNRelayAddrs([]multiaddr.Multiaddr{listenAddr})
+
+	defer func() {
+		turnClients.Lock()
+		turnClients.m = oldClients
+		turnClients.Unlock()
+		turnClientConns.Lock()
+		turnClientConns.m = oldClientConns
+		turnClientConns.Unlock()
+		turnRelayConns.Lock()
+		turnRelayConns.m, turnRelayConns.owners = oldRelays, oldOwners
+		turnRelayConns.Unlock()
+		setTURNRelayAddrs(oldAddrs)
+	}()
+
+	retireBootTURNServer(h, server)
+	select {
+	case removed := <-closeSawListenerRemoved:
+		if !removed {
+			t.Fatal("TURN relay PacketConn closed while its QUIC listener was still registered")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("TURN relay PacketConn was not closed")
+	}
+	if !control.closed.Load() {
+		t.Fatal("TURN control socket was not closed after relay deallocation")
 	}
 }
 
