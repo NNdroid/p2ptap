@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	ic "github.com/libp2p/go-libp2p/core/crypto"
@@ -14,6 +15,8 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	webrtc "github.com/libp2p/go-libp2p/p2p/transport/webrtc"
 	ma "github.com/multiformats/go-multiaddr"
+
+	"p2ptap/pkg/maddrutil"
 )
 
 // webrtcSignalTimeout bounds one SDP exchange phase (send or recv) and the whole
@@ -102,6 +105,9 @@ func (n *Node) webrtcSignalEligible(pid peer.ID) bool {
 	if n.isBootstrapPeer(pid) {
 		return false
 	}
+	if n.hasActiveWebRTCSignalConn(pid) {
+		return false
+	}
 	if _, inflight := n.webRTCSignalInFlight.Load(pid); inflight {
 		return false
 	}
@@ -159,7 +165,7 @@ func (n *Node) webrtcSignalUpgrade(pid peer.ID) {
 		n.noteWebRTCSignalFailure(pid)
 		return
 	}
-	n.registerWebRTCSignalConn(pid, conn)
+	n.registerWebRTCSignalConn(pid, conn, network.DirOutbound)
 }
 
 // handleWebRTCSignal is the RESPONDER path: an inbound offer arrived on a
@@ -199,7 +205,7 @@ func (n *Node) handleWebRTCSignal(s network.Stream) {
 		n.noteWebRTCSignalFailure(remote)
 		return
 	}
-	n.registerWebRTCSignalConn(remote, conn)
+	n.registerWebRTCSignalConn(remote, conn, network.DirInbound)
 }
 
 // dialSignalTransport opens the signaling stream to target over whatever path
@@ -212,16 +218,75 @@ func (n *Node) dialSignalTransport(ctx context.Context, target peer.ID) (*nodeSi
 	return &nodeSignalTransport{s: s}, nil
 }
 
-// registerWebRTCSignalConn surfaces a negotiated WebRTC connection as a data
-// path: open one application ProtocolID stream, register it with the strategy
-// dispatcher (multipath / DWRR), and feed its reads into handleStream.
-func (n *Node) registerWebRTCSignalConn(pid peer.ID, conn tpt.CapableConn) {
+// registerWebRTCSignalConn surfaces a negotiated WebRTC connection as a full
+// bidirectional direct data path:
+//  1. Assigns a unique connection ID and direction so streamRegistryKey never
+//     collides between inbound and outbound streams or across reconnects.
+//  2. Registers the active connection on Node so isDirectlyConnected,
+//     clearRelayOnlyPeer, topology reporting, and shutdown handle it cleanly.
+//  3. Runs an AcceptStream loop to receive DataChannels opened by the remote
+//     side (critical: OpenStream alone creates a one-way write channel that the
+//     peer only sees via AcceptStream).
+//  4. Opens one outbound application stream and hands both inbound and outbound
+//     streams to StrategyDispatcher and handleStream.
+func (n *Node) registerWebRTCSignalConn(pid peer.ID, conn tpt.CapableConn, dir network.Direction) {
+	connID := fmt.Sprintf("webrtc-signal-%d", n.webrtcSignalSeq.Add(1))
+	localPubKey := n.Host.Peerstore().PubKey(n.Host.ID())
+	sc := &webrtcSignalConn{
+		id:          connID,
+		conn:        conn,
+		localPubKey: localPubKey,
+		dir:         dir,
+		openedAt:    time.Now(),
+	}
+
+	n.webrtcSignalConnsMu.Lock()
+	if n.webrtcSignalConns == nil {
+		n.webrtcSignalConns = make(map[peer.ID]*webrtcSignalConn)
+	}
+	prev := n.webrtcSignalConns[pid]
+	n.webrtcSignalConns[pid] = sc
+	n.webrtcSignalConnsMu.Unlock()
+	if prev != nil && prev != sc {
+		_ = prev.Close()
+	}
+
+	// Clear relay-only status and purge any old circuit streams so traffic flips
+	// off relays onto this direct WebRTC link immediately.
+	n.clearRelayOnlyPeer(pid)
+	n.directConnectedMu.Lock()
+	if n.directConnected == nil {
+		n.directConnected = make(map[peer.ID]bool)
+	}
+	n.directConnected[pid] = true
+	n.directConnectedMu.Unlock()
+	if n.Dispatcher != nil && n.Dispatcher.PurgeCircuitStreams(pid) > 0 {
+		if n.lsaPool != nil {
+			n.lsaPool.Invalidate(pid)
+		}
+		if n.metaPool != nil {
+			n.metaPool.Invalidate(pid)
+		}
+		if n.echoPool != nil {
+			n.echoPool.Invalidate(pid)
+		}
+		if n.muxEngine != nil {
+			n.muxEngine.Invalidate(pid)
+		}
+	}
+	n.setWebRTCSignalStatus(pid, "up")
+
+	// Accept inbound DataChannel streams opened by the remote peer.
+	n.wg.Add(1)
+	go n.acceptWebRTCSignalStreams(pid, sc)
+
 	ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
 	defer cancel()
 	muxed, err := conn.OpenStream(ctx)
 	if err != nil {
 		log.Warn("webrtc-signal: open data stream to %s failed: %v", pid.ShortString(), err)
-		_ = conn.Close()
+		n.unregisterWebRTCSignalConn(pid, sc, "failed")
+		_ = sc.Close()
 		n.noteWebRTCSignalFailure(pid)
 		return
 	}
@@ -232,13 +297,14 @@ func (n *Node) registerWebRTCSignalConn(pid peer.ID, conn tpt.CapableConn) {
 	if transportName == "" {
 		transportName = "/webrtc-signal/" + pid.String()
 	}
-	stream := n.wrapWebRTCStream(pid, conn, muxed)
+	stream := sc.wrapStream(muxed, network.DirOutbound)
 	// Reserve the data-stream admission before registering or launching the
 	// handler. This closes the scheduling gap where Node.Close could finish
 	// draining before the new goroutine reaches gateStream and registers itself.
 	if !n.streamGateData.acquire(pid) {
 		_ = stream.Reset()
-		_ = conn.Close()
+		n.unregisterWebRTCSignalConn(pid, sc, "failed")
+		_ = sc.Close()
 		n.noteWebRTCSignalFailure(pid)
 		return
 	}
@@ -248,24 +314,131 @@ func (n *Node) registerWebRTCSignalConn(pid peer.ID, conn tpt.CapableConn) {
 		n.handleStream(stream)
 	}()
 
-	n.setWebRTCSignalStatus(pid, "up")
 	log.Info("WebRTC signaling link to %s established via %s", pid.ShortString(), transportName)
+}
+
+// acceptWebRTCSignalStreams reads inbound DataChannel streams opened by pid on
+// sc until sc closes or the node shuts down, then clears the active entry so
+// future upgrade ticks can re-establish a dropped WebRTC link.
+func (n *Node) acceptWebRTCSignalStreams(pid peer.ID, sc *webrtcSignalConn) {
+	defer n.wg.Done()
+	defer n.unregisterWebRTCSignalConn(pid, sc, "down")
+	for {
+		if n.ctx.Err() != nil || sc.IsClosed() {
+			return
+		}
+		muxed, err := sc.conn.AcceptStream()
+		if err != nil {
+			if n.ctx.Err() == nil && !sc.IsClosed() {
+				log.Debug("webrtc-signal: accept stream loop for %s ended: %v", pid.ShortString(), err)
+			}
+			_ = sc.Close()
+			return
+		}
+		stream := sc.wrapStream(muxed, network.DirInbound)
+		if !n.streamGateData.acquire(pid) {
+			_ = stream.Reset()
+			continue
+		}
+		n.Dispatcher.RegisterStream(pid, streamRegistryKey(stream), stream)
+		go func() {
+			defer n.streamGateData.release(pid)
+			n.handleStream(stream)
+		}()
+	}
+}
+
+func (n *Node) unregisterWebRTCSignalConn(pid peer.ID, sc *webrtcSignalConn, status string) {
+	n.webrtcSignalConnsMu.Lock()
+	cur := n.webrtcSignalConns[pid]
+	if cur == sc {
+		delete(n.webrtcSignalConns, pid)
+	}
+	n.webrtcSignalConnsMu.Unlock()
+	if cur == sc {
+		hasLibp2pDirect := n.hasActiveLibp2pDirectConn(pid)
+		n.directConnectedMu.Lock()
+		if hasLibp2pDirect {
+			if n.directConnected == nil {
+				n.directConnected = make(map[peer.ID]bool)
+			}
+			n.directConnected[pid] = true
+		} else {
+			delete(n.directConnected, pid)
+		}
+		n.directConnectedMu.Unlock()
+		if curStatus, ok := n.webRTCSignalStatus.Load(pid); !ok || curStatus == "up" {
+			n.setWebRTCSignalStatus(pid, status)
+		}
+		// If the host also has no libp2p direct conn to pid, re-mark relay-only
+		// if relay/circuit paths remain so the upgrade loop can re-dial later.
+		if n.Host != nil && !hasLibp2pDirect &&
+			(n.Host.Network().Connectedness(pid) != network.NotConnected || n.relayHopForTarget(pid) != "") {
+			n.markRelayOnlyPeer(pid)
+		}
+	}
+}
+
+func (n *Node) hasActiveLibp2pDirectConn(pid peer.ID) bool {
+	if n.Host == nil {
+		return false
+	}
+	for _, conn := range n.Host.Network().ConnsToPeer(pid) {
+		if conn != nil && !conn.IsClosed() && conn.RemoteMultiaddr() != nil && !maddrutil.IsCircuitRelay(conn.RemoteMultiaddr()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *Node) hasActiveWebRTCSignalConn(pid peer.ID) bool {
+	n.webrtcSignalConnsMu.Lock()
+	sc := n.webrtcSignalConns[pid]
+	n.webrtcSignalConnsMu.Unlock()
+	return sc != nil && !sc.IsClosed()
+}
+
+func (n *Node) closeAllWebRTCSignalConns() {
+	n.webrtcSignalConnsMu.Lock()
+	conns := make(map[peer.ID]*webrtcSignalConn, len(n.webrtcSignalConns))
+	for pid, sc := range n.webrtcSignalConns {
+		conns[pid] = sc
+		delete(n.webrtcSignalConns, pid)
+	}
+	n.webrtcSignalConnsMu.Unlock()
+	for pid, sc := range conns {
+		if sc != nil {
+			_ = sc.Close()
+		}
+		if curStatus, ok := n.webRTCSignalStatus.Load(pid); !ok || curStatus == "up" {
+			n.setWebRTCSignalStatus(pid, "down")
+		}
+		hasLibp2pDirect := n.hasActiveLibp2pDirectConn(pid)
+		n.directConnectedMu.Lock()
+		if hasLibp2pDirect {
+			if n.directConnected == nil {
+				n.directConnected = make(map[peer.ID]bool)
+			}
+			n.directConnected[pid] = true
+		} else {
+			delete(n.directConnected, pid)
+		}
+		n.directConnectedMu.Unlock()
+	}
 }
 
 // wrapWebRTCStream adapts the bare muxed stream returned by a signaled WebRTC
 // connection into the full network.Stream the dispatcher/handleStream consume.
-// The webrtc connection never enters the swarm (so ConnectedF / connection
-// tracking are untouched), and its stream type only implements MuxedStream, so
-// we supply the Conn()/Stat()/etc. surface here.
 func (n *Node) wrapWebRTCStream(pid peer.ID, conn tpt.CapableConn, muxed network.MuxedStream) network.Stream {
 	localPubKey := n.Host.Peerstore().PubKey(n.Host.ID())
-	return &webrtcSignalStream{
-		MuxedStream: muxed,
-		conn: &webrtcSignalConn{
-			conn:        conn,
-			localPubKey: localPubKey,
-		},
+	sc := &webrtcSignalConn{
+		id:          fmt.Sprintf("webrtc-signal-%d", n.webrtcSignalSeq.Add(1)),
+		conn:        conn,
+		localPubKey: localPubKey,
+		dir:         network.DirUnknown,
+		openedAt:    time.Now(),
 	}
+	return sc.wrapStream(muxed, network.DirUnknown)
 }
 
 // noteWebRTCSignalFailure records a failed attempt and parks the peer in the
@@ -282,7 +455,7 @@ func (n *Node) setWebRTCSignalStatus(pid peer.ID, status string) {
 
 // webRTCSignalStatusFor reads the per-peer signaling status for the WebUI.
 func (n *Node) webRTCSignalStatusFor(pid peer.ID) string {
-	if !n.config().Transports.EnableWebRTCSignaling {
+	if cfg := n.config(); cfg != nil && !cfg.Transports.EnableWebRTCSignaling {
 		return "disabled"
 	}
 	if v, ok := n.webRTCSignalStatus.Load(pid); ok {
@@ -294,38 +467,56 @@ func (n *Node) webRTCSignalStatusFor(pid peer.ID) string {
 }
 
 // webrtcSignalConn adapts a signaled webrtc connection (tpt.CapableConn) to the
-// network.Conn surface the data path reads (RemotePeer / RemoteMultiaddr).
-// The full interface is satisfied with delegations and inert stubs; the fields
-// the strategy layer never touches (Stat, ID, NewStream, GetStreams) are
-// defaulted rather than plumbed, because this connection intentionally lives
-// OUTSIDE the swarm's connection registry.
+// network.Conn surface the data path reads (RemotePeer / RemoteMultiaddr / ID / Stat).
 type webrtcSignalConn struct {
+	id          string
 	conn        tpt.CapableConn
 	localPubKey ic.PubKey
+	dir         network.Direction
+	openedAt    time.Time
+	streamSeq   atomic.Uint64
 }
 
 var _ network.Conn = (*webrtcSignalConn)(nil)
 
-func (c *webrtcSignalConn) Close() error                          { return c.conn.Close() }
+func (c *webrtcSignalConn) wrapStream(muxed network.MuxedStream, dir network.Direction) *webrtcSignalStream {
+	return &webrtcSignalStream{
+		MuxedStream: muxed,
+		conn:        c,
+		id:          fmt.Sprintf("%s-s%d", c.id, c.streamSeq.Add(1)),
+		proto:       ProtocolID,
+		dir:         dir,
+		openedAt:    time.Now(),
+	}
+}
+
+func (c *webrtcSignalConn) Close() error                                  { return c.conn.Close() }
 func (c *webrtcSignalConn) CloseWithError(code network.ConnErrorCode) error { return c.conn.CloseWithError(code) }
-func (c *webrtcSignalConn) ID() string                            { return "webrtc-signal" }
-func (c *webrtcSignalConn) IsClosed() bool                        { return c.conn.IsClosed() }
-func (c *webrtcSignalConn) As(target any) bool                    { return c.conn.As(target) }
-func (c *webrtcSignalConn) LocalPeer() peer.ID                    { return c.conn.LocalPeer() }
-func (c *webrtcSignalConn) RemotePeer() peer.ID                   { return c.conn.RemotePeer() }
-func (c *webrtcSignalConn) LocalMultiaddr() ma.Multiaddr          { return c.conn.LocalMultiaddr() }
-func (c *webrtcSignalConn) RemoteMultiaddr() ma.Multiaddr         { return c.conn.RemoteMultiaddr() }
-func (c *webrtcSignalConn) LocalPublicKey() ic.PubKey             { return c.localPubKey }
-func (c *webrtcSignalConn) RemotePublicKey() ic.PubKey            { return c.conn.RemotePublicKey() }
-func (c *webrtcSignalConn) ConnState() network.ConnectionState    { return c.conn.ConnState() }
-func (c *webrtcSignalConn) Stat() network.ConnStats               { return network.ConnStats{} }
-func (c *webrtcSignalConn) Scope() network.ConnScope              { return &network.NullScope{} }
+func (c *webrtcSignalConn) ID() string                                    { return c.id }
+func (c *webrtcSignalConn) IsClosed() bool                                { return c.conn.IsClosed() }
+func (c *webrtcSignalConn) As(target any) bool                            { return c.conn.As(target) }
+func (c *webrtcSignalConn) LocalPeer() peer.ID                            { return c.conn.LocalPeer() }
+func (c *webrtcSignalConn) RemotePeer() peer.ID                           { return c.conn.RemotePeer() }
+func (c *webrtcSignalConn) LocalMultiaddr() ma.Multiaddr                  { return c.conn.LocalMultiaddr() }
+func (c *webrtcSignalConn) RemoteMultiaddr() ma.Multiaddr                 { return c.conn.RemoteMultiaddr() }
+func (c *webrtcSignalConn) LocalPublicKey() ic.PubKey                     { return c.localPubKey }
+func (c *webrtcSignalConn) RemotePublicKey() ic.PubKey                    { return c.conn.RemotePublicKey() }
+func (c *webrtcSignalConn) ConnState() network.ConnectionState            { return c.conn.ConnState() }
+func (c *webrtcSignalConn) Stat() network.ConnStats {
+	return network.ConnStats{
+		Stats: network.Stats{
+			Direction: c.dir,
+			Opened:    c.openedAt,
+		},
+	}
+}
+func (c *webrtcSignalConn) Scope() network.ConnScope { return &network.NullScope{} }
 func (c *webrtcSignalConn) NewStream(ctx context.Context) (network.Stream, error) {
 	muxed, err := c.conn.OpenStream(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &webrtcSignalStream{MuxedStream: muxed, conn: c}, nil
+	return c.wrapStream(muxed, network.DirOutbound), nil
 }
 func (c *webrtcSignalConn) GetStreams() []network.Stream { return nil }
 
@@ -333,17 +524,29 @@ func (c *webrtcSignalConn) GetStreams() []network.Stream { return nil }
 // network.Stream requires (Conn / ID / Protocol / Stat / Scope / ResetWithError).
 type webrtcSignalStream struct {
 	network.MuxedStream
-	conn *webrtcSignalConn
+	conn     *webrtcSignalConn
+	id       string
+	proto    protocol.ID
+	dir      network.Direction
+	openedAt time.Time
 }
 
 var _ network.Stream = (*webrtcSignalStream)(nil)
 
-func (s *webrtcSignalStream) ID() string                    { return "webrtc-signal" }
-func (s *webrtcSignalStream) Protocol() protocol.ID         { return "" }
-func (s *webrtcSignalStream) SetProtocol(id protocol.ID) error { return nil }
-func (s *webrtcSignalStream) Stat() network.Stats           { return network.Stats{} }
-func (s *webrtcSignalStream) Conn() network.Conn            { return s.conn }
-func (s *webrtcSignalStream) Scope() network.StreamScope    { return &network.NullScope{} }
+func (s *webrtcSignalStream) ID() string            { return s.id }
+func (s *webrtcSignalStream) Protocol() protocol.ID { return s.proto }
+func (s *webrtcSignalStream) SetProtocol(id protocol.ID) error {
+	s.proto = id
+	return nil
+}
+func (s *webrtcSignalStream) Stat() network.Stats {
+	return network.Stats{
+		Direction: s.dir,
+		Opened:    s.openedAt,
+	}
+}
+func (s *webrtcSignalStream) Conn() network.Conn         { return s.conn }
+func (s *webrtcSignalStream) Scope() network.StreamScope { return &network.NullScope{} }
 func (s *webrtcSignalStream) ResetWithError(code network.StreamErrorCode) error {
 	return s.MuxedStream.Reset()
 }

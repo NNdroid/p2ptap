@@ -1,10 +1,16 @@
 package node
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
+	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
+	ma "github.com/multiformats/go-multiaddr"
 
 	"p2ptap/pkg/config"
 )
@@ -344,5 +350,122 @@ func TestRelayOnlyPeerIDsIncludesPeersInDirectDialBackoff(t *testing.T) {
 	got := n.relayOnlyPeerIDs()
 	if len(got) != 1 || got[0] != pid {
 		t.Fatalf("relayOnlyPeerIDs() = %v, want [%s] despite direct-dial backoff", got, pid)
+	}
+}
+
+func TestAllDirectUpgradePeersIncludesBootRelayedPeers(t *testing.T) {
+	bootHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("bootHost: %v", err)
+	}
+	t.Cleanup(func() { _ = bootHost.Close() })
+
+	nodeHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("nodeHost: %v", err)
+	}
+	t.Cleanup(func() { _ = nodeHost.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	if err := nodeHost.Connect(ctx, peer.AddrInfo{ID: bootHost.ID(), Addrs: bootHost.Addrs()}); err != nil {
+		t.Fatalf("connect boot: %v", err)
+	}
+
+	bootMA := fmt.Sprintf("%s/p2p/%s", bootHost.Addrs()[0].String(), bootHost.ID().String())
+	targetID := peer.ID("12D3KooWBootRelayedTarget00001")
+	n := &Node{
+		Host:           nodeHost,
+		Config:         &config.Config{BootstrapPeers: []string{bootMA}},
+		bootRelayConns: map[peer.ID]*bootRelayConn{bootHost.ID(): {}},
+		ctx:            ctx,
+		cancel:         cancel,
+	}
+	n.peerMeta.Store(targetID, PeerMeta{NodeName: "peerB"})
+
+	peers := n.allDirectUpgradePeers()
+	if len(peers) != 1 || peers[0] != targetID {
+		t.Fatalf("allDirectUpgradePeers() = %v, want [%s]", peers, targetID)
+	}
+	cands := n.allDirectUpgradeCandidates(time.Now(), relayUpgradeFlapWindow)
+	if len(cands) != 1 || cands[0] != targetID {
+		t.Fatalf("allDirectUpgradeCandidates() = %v, want [%s]", cands, targetID)
+	}
+
+	// Exponential backoff must also gate boot-relayed peers after consecutive failures.
+	n.noteRelayUpgradeResult(targetID, false, relayUpgradeMaxBackoff)
+	n.noteRelayUpgradeResult(targetID, false, relayUpgradeMaxBackoff)
+	if after := n.allDirectUpgradeCandidates(time.Now(), relayUpgradeFlapWindow); len(after) != 0 {
+		t.Fatalf("expected backoff to suppress %s, got %v", targetID, after)
+	}
+}
+
+func TestEnsureBootQUICConnectionDialsAdvertisedQUIC(t *testing.T) {
+	bootHost, err := libp2p.New(
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"),
+	)
+	if err != nil {
+		t.Fatalf("boot host: %v", err)
+	}
+	t.Cleanup(func() { _ = bootHost.Close() })
+
+	clientHost, err := libp2p.New(
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"),
+	)
+	if err != nil {
+		t.Fatalf("client host: %v", err)
+	}
+	t.Cleanup(func() { _ = clientHost.Close() })
+
+	var tcpAddr, quicAddr ma.Multiaddr
+	for _, a := range bootHost.Addrs() {
+		switch TransportOf(a) {
+		case "tcp":
+			tcpAddr = a
+		case "quic":
+			quicAddr = a
+		}
+	}
+	if tcpAddr == nil || quicAddr == nil {
+		t.Fatalf("expected both tcp and quic addrs on bootHost, got %v", bootHost.Addrs())
+	}
+
+	// Connect over TCP ONLY first (simulating TCP-only bootstrap config or TCP winning the race).
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	if err := clientHost.Connect(ctx, peer.AddrInfo{ID: bootHost.ID(), Addrs: []ma.Multiaddr{tcpAddr}}); err != nil {
+		t.Fatalf("initial TCP connect: %v", err)
+	}
+	hasQUIC := func() bool {
+		for _, c := range clientHost.Network().ConnsToPeer(bootHost.ID()) {
+			if c != nil && !c.IsClosed() && TransportOfConn(c) == "quic" {
+				return true
+			}
+		}
+		return false
+	}
+	if hasQUIC() {
+		t.Fatal("expected only TCP connection initially")
+	}
+
+	// Simulate Identify revealing the boot's QUIC address in Peerstore.
+	clientHost.Peerstore().AddAddr(bootHost.ID(), quicAddr, peerstore.PermanentAddrTTL)
+	cfg := config.DefaultConfig()
+	cfg.Transports.EnableQUICReuse = true
+	n := &Node{
+		Host:   clientHost,
+		Config: cfg,
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	n.ensureBootQUICConnection(bootHost.ID())
+
+	if !hasQUIC() {
+		t.Fatalf("expected ensureBootQUICConnection to establish a QUIC connection; conns=%d",
+			len(clientHost.Network().ConnsToPeer(bootHost.ID())))
+	}
+	// Verify client retains TCP and added QUIC (not Connectedness NotConnected).
+	if clientHost.Network().Connectedness(bootHost.ID()) != network.Connected {
+		t.Fatal("expected Connected state to bootHost")
 	}
 }

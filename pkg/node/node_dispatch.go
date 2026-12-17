@@ -623,8 +623,11 @@ func (n *Node) invalidateRouteCache() {
 // reachable peer in an overlay-relay envelope just because the application
 // peerMap has not been populated yet (SeqSync handshake window).
 func (n *Node) isDirectlyConnected(targetPeer peer.ID) bool {
-	if n.Host == nil || targetPeer == n.Host.ID() {
+	if n == nil || n.Host == nil || targetPeer == n.Host.ID() {
 		return false
+	}
+	if n.hasActiveWebRTCSignalConn(targetPeer) {
+		return true
 	}
 	if n.Host.Network().Connectedness(targetPeer) == network.NotConnected {
 		return false

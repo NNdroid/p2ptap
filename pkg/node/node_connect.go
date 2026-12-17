@@ -288,13 +288,13 @@ func (n *Node) relayOnlyDirectUpgradeLoop() {
 			cfg := n.config()
 			maxBackoff := cfg.RelayUpgradeMaxBackoff
 			flapWindow := resolveRelayUpgradeFlapWindow(cfg.RelayUpgradeFlapWindow)
-			relayOnly := n.relayUpgradeCandidates(time.Now(), flapWindow)
+			relayOnly := n.allDirectUpgradeCandidates(time.Now(), flapWindow)
 
 			// WebRTC signaling has its own per-peer in-flight guard and 60s
 			// failure backoff. Run it independently of the direct-dial backoff:
 			// a peer whose ordinary direct dial reached the 30m cap must not also
 			// lose ICE retries for those same 30 minutes.
-			for _, pid := range n.relayOnlyPeerIDs() {
+			for _, pid := range n.allDirectUpgradePeers() {
 				if pid != n.Host.ID() && !n.isBootstrapPeer(pid) && !n.isDirectlyConnected(pid) {
 					n.maybeWebRTCSignalUpgrade(pid)
 				}
@@ -334,70 +334,185 @@ func (n *Node) relayOnlyDirectUpgradeLoop() {
 // back off peers that repeatedly fail instead of retrying every tick.
 func (n *Node) attemptDirectUpgrade(pid peer.ID) bool {
 	// Direct candidates: peerstore addrs minus loopback minus circuit addrs.
-	direct := directCandidates(filterUndialableAddrs(n.Host.Peerstore().Addrs(pid)))
+	rawDirect := directCandidates(filterUndialableAddrs(n.Host.Peerstore().Addrs(pid)))
+	direct := n.filterRecentlyFailedAddrs(pid, rawDirect)
 
-	// No usable direct addrs (expired TTL): rediscover via DHT. Only addrs that
-	// came out of the DHT are re-registered below — the ones already in the
-	// peerstore need no re-registration, and re-registering them would renew
-	// their TTL on every failed attempt, so a dead NAT mapping would be cached
-	// forever and this lookup could never run again.
+	lookupDHT := func() []multiaddr.Multiaddr {
+		if n.DHT == nil {
+			return nil
+		}
+		dCtx, dCancel := context.WithTimeout(n.ctx, 8*time.Second)
+		defer dCancel()
+		info, err := n.DHT.FindPeer(dCtx, pid)
+		if err != nil {
+			return nil
+		}
+		return directCandidates(filterUndialableAddrs(info.Addrs))
+	}
+
+	dhtQueried := false
 	var fresh []multiaddr.Multiaddr
 	if len(direct) == 0 && n.DHT != nil {
-		ctx, cancel := context.WithTimeout(n.ctx, 8*time.Second)
-		info, err := n.DHT.FindPeer(ctx, pid)
-		cancel()
-		if err == nil {
-			fresh = directCandidates(filterUndialableAddrs(info.Addrs))
-			direct = append(direct, fresh...)
-		}
-	}
-	if len(direct) == 0 {
-		// No usable direct address, but the peer may still sit behind a NAT that
-		// full-ICE WebRTC can cross: candidates are exchanged via the signal
-		// stream, so we do not need any direct multiaddr from the peerstore.
-		n.maybeWebRTCSignalUpgrade(pid)
-		return false
+		dhtQueried = true
+		fresh = lookupDHT()
+		direct = append(direct, fresh...)
 	}
 
-	direct = prioritizeMultiaddrs(direct)
+	tryDirectDial := func(addrs []multiaddr.Multiaddr) bool {
+		if len(addrs) == 0 {
+			return false
+		}
+		sorted := prioritizeMultiaddrs(addrs)
+		timeout := n.config().HolePunchTimeout
+		if timeout <= 0 || timeout > 120*time.Second {
+			timeout = 15 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(n.ctx, timeout)
+		defer cancel()
+		// ForceDirectDial keeps the swarm from racing the peerstore's circuit addrs
+		// (which would instantly "win" and report a false direct upgrade).
+		if err := n.Host.Connect(network.WithForceDirectDial(ctx, "p2ptap-relay-upgrade"), peer.AddrInfo{ID: pid, Addrs: sorted}); err != nil {
+			log.Debug("Direct upgrade for relay-only peer %s failed this round: %v", pid.ShortString(), err)
+			return false
+		}
+		return n.isDirectlyConnected(pid)
+	}
+
 	if len(fresh) > 0 {
 		n.Host.Peerstore().AddAddrs(pid, fresh, relayRediscoveryAddrTTL)
 	}
+	if tryDirectDial(direct) {
+		log.Info("Relay-only peer %s upgraded to DIRECT connection", pid.String())
+		n.clearRelayOnlyPeer(pid)
+		return true
+	}
 
-	timeout := n.config().HolePunchTimeout
-	if timeout <= 0 || timeout > 120*time.Second {
-		timeout = 15 * time.Second
+	// Peerstore often holds RFC1918 LAN or stale NAT addresses, causing len(direct)>0
+	// even when every stored direct address is unreachable. Fall back to DHT
+	// rediscovery after a failed direct dial and try any newly discovered addrs.
+	if !dhtQueried && n.DHT != nil {
+		if discovered := lookupDHT(); len(discovered) > 0 {
+			known := make(map[string]struct{}, len(rawDirect))
+			for _, a := range rawDirect {
+				known[a.String()] = struct{}{}
+			}
+			var novel []multiaddr.Multiaddr
+			for _, a := range discovered {
+				if _, ok := known[a.String()]; !ok {
+					novel = append(novel, a)
+				}
+			}
+			if len(novel) > 0 {
+				n.Host.Peerstore().AddAddrs(pid, novel, relayRediscoveryAddrTTL)
+				n.clearDialFailedAddrs(pid)
+				if tryDirectDial(novel) {
+					log.Info("Relay-only peer %s upgraded to DIRECT connection via DHT rediscovery", pid.String())
+					n.clearRelayOnlyPeer(pid)
+					return true
+				}
+			}
+		}
 	}
-	ctx, cancel := context.WithTimeout(n.ctx, timeout)
-	defer cancel()
-	// ForceDirectDial keeps the swarm from racing the peerstore's circuit addrs
-	// (which would instantly "win" and report a false direct upgrade).
-	if err := n.Host.Connect(network.WithForceDirectDial(ctx, "p2ptap-relay-upgrade"), peer.AddrInfo{ID: pid, Addrs: direct}); err != nil {
-		log.Debug("Direct upgrade for relay-only peer %s failed this round: %v", pid.ShortString(), err)
-		n.maybeWebRTCSignalUpgrade(pid)
-		return false
+
+	// Trigger WebRTC ICE signaling as a direct punch fallback, and if the peer is
+	// currently only on boot/overlay relay (no /p2p-circuit conn yet), establish
+	// a circuit conn in the background so libp2p DCUtR can also punch.
+	n.maybeWebRTCSignalUpgrade(pid)
+	if n.config().Transports.CircuitRelayEnabled() && !n.hasPeerConnection(pid) {
+		if circuits := n.SynthesizeRelayCircuitAddrs(pid); len(circuits) > 0 {
+			go func() {
+				cCtx, cCancel := context.WithTimeout(n.ctx, 10*time.Second)
+				defer cCancel()
+				cCtx = network.WithAllowLimitedConn(cCtx, "p2ptap-dcutr-circuit")
+				_ = n.Host.Connect(cCtx, peer.AddrInfo{ID: pid, Addrs: circuits})
+			}()
+		}
 	}
-	if !n.isDirectlyConnected(pid) {
-		return false
-	}
-	log.Info("Relay-only peer %s upgraded to DIRECT connection", pid.String())
-	n.clearRelayOnlyPeer(pid)
-	return true
+	return false
 }
 
 // maybeWebRTCSignalUpgrade kicks off an async WebRTC signaling upgrade for a
-// relay-only peer whose direct dial just failed. The full-ICE candidate exchange
-// runs over the relay control channel, so this works even when the peer has no
-// reachable direct multiaddr at all — the ICE agents discover each other's
-// public/relay candidates via STUN/TURN and punch through the NAT. No-op when
-// signaling is disabled or the peer is not relay-only. webrtcSignalUpgrade
-// re-checks eligibility and the offerer role (higher peer.ID offers), so the
-// goroutine is cheap and self-limiting.
+// non-direct peer whose direct dial just failed. The full-ICE candidate exchange
+// runs over the relay/circuit/boot-relay control channel, so this works even when
+// the peer has no reachable direct multiaddr at all.
 func (n *Node) maybeWebRTCSignalUpgrade(pid peer.ID) {
-	if !n.config().Transports.EnableWebRTCSignaling || !n.isRelayOnlyPeer(pid) {
+	if !n.config().Transports.EnableWebRTCSignaling {
+		return
+	}
+	if n.isDirectlyConnected(pid) {
+		return
+	}
+	if !n.isRelayOnlyPeer(pid) && n.relayHopForTarget(pid) == "" && !n.hasPeerConnection(pid) {
 		return
 	}
 	go n.webrtcSignalUpgrade(pid)
+}
+
+// ensureBootQUICConnection ensures that when a node connects to a bootstrap peer
+// over TCP (e.g., /tcp/4001 config or TCP winning the dial race), we also try to
+// establish a QUIC connection on our shared quicreuse socket whenever the boot
+// advertises /quic-v1 addresses. That lets the boot observe and reflect our real
+// NAT-mapped UDP/QUIC address (for HolePunchAddrs and PeekMap peer discovery).
+func (n *Node) ensureBootQUICConnection(bootID peer.ID) {
+	if n == nil || n.Host == nil || bootID == "" || bootID == n.Host.ID() {
+		return
+	}
+	if !n.config().Transports.EnableQUICReuse {
+		return
+	}
+	for _, c := range n.Host.Network().ConnsToPeer(bootID) {
+		if c != nil && !c.IsClosed() && TransportOfConn(c) == "quic" {
+			return
+		}
+	}
+	if v, ok := n.bootQUICTried.Load(bootID); ok {
+		if until, ok := v.(time.Time); ok && time.Now().Before(until) {
+			return
+		}
+	}
+	n.bootQUICTried.Store(bootID, time.Now().Add(60*time.Second))
+
+	findQUICAddrs := func() []multiaddr.Multiaddr {
+		var quicAddrs []multiaddr.Multiaddr
+		for _, a := range n.Host.Peerstore().Addrs(bootID) {
+			if a == nil || maddrutil.IsCircuitRelay(a) {
+				continue
+			}
+			if TransportOf(a) == "quic" {
+				quicAddrs = append(quicAddrs, a)
+			}
+		}
+		return prioritizeMultiaddrs(quicAddrs)
+	}
+
+	quicAddrs := findQUICAddrs()
+	if len(quicAddrs) == 0 {
+		// Wait briefly for libp2p Identify to populate the boot peer's QUIC
+		// listen addresses when bootstrap_peers only configured a /tcp/ address.
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-time.After(750 * time.Millisecond):
+		}
+		for _, c := range n.Host.Network().ConnsToPeer(bootID) {
+			if c != nil && !c.IsClosed() && TransportOfConn(c) == "quic" {
+				return
+			}
+		}
+		quicAddrs = findQUICAddrs()
+	}
+	if len(quicAddrs) == 0 {
+		return
+	}
+
+	dialCtx, cancel := context.WithTimeout(n.ctx, 8*time.Second)
+	defer cancel()
+	for _, qa := range quicAddrs {
+		if err := n.dialPeerToAddr(dialCtx, bootID, qa); err == nil {
+			log.Debug("Established supplemental QUIC connection to bootstrap %s via %s", bootID.ShortString(), qa.String())
+			return
+		}
+	}
 }
 
 // Multipath path-repair cadences: a failed fill dial retries soon, a healthy
@@ -988,6 +1103,9 @@ func (n *Node) openStreamViaRelay(target peer.ID, proto protocol.ID) (network.St
 }
 
 func (n *Node) hasPeerConnection(target peer.ID) bool {
+	if n.hasActiveWebRTCSignalConn(target) {
+		return true
+	}
 	state := n.Host.Network().Connectedness(target)
 	return state == network.Connected || state == network.Limited
 }

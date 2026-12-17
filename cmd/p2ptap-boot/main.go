@@ -304,7 +304,9 @@ type peekMapHub struct {
 	// keeps the different PSK networks invisible to one another in the WebUI /
 	// peer list. Backbone (mesh) peers are exempt from this filter because the
 	// remote boot re-applies it on its own side.
-	netResolver func(peer.ID) string
+	netResolver   func(peer.ID) string
+	onAuthSuccess func(peer.ID)
+	onPeerJoin    func(peer.ID, network.Stream)
 }
 
 func newPeekMapHub() *peekMapHub {
@@ -485,9 +487,9 @@ func (h *peekMapHub) publishBootInfo(self host.Host, nodeName, version string) {
 // /p2p/<id> suffix names the peer being described, and the frame arrives on an
 // already-PSK-authenticated stream from the boot, so the trust gate in
 // ingestPeekMapNodeInfo passes on the viaPeer basis alone.
-func (h *peekMapHub) broadcastPeerAddrFrame(from, pID peer.ID, addrs, removed []string, netID, nodeName string) {
+func buildPeerAddrFrame(from, pID peer.ID, addrs, removed []string, nodeName string) ([]byte, bool) {
 	if len(addrs) == 0 && len(removed) == 0 {
-		return
+		return nil, false
 	}
 	info := node.PeekMapNodeInfo{
 		PeerID:      pID.String(),
@@ -505,7 +507,7 @@ func (h *peekMapHub) broadcastPeerAddrFrame(from, pID peer.ID, addrs, removed []
 	payload, err := json.Marshal(info)
 	if err != nil {
 		log.Warn("[peek-map] marshal peer addr frame failed: %v", err)
-		return
+		return nil, false
 	}
 	msg := PeekMapMessage{
 		Type:    PeekMapUpdate,
@@ -515,6 +517,14 @@ func (h *peekMapHub) broadcastPeerAddrFrame(from, pID peer.ID, addrs, removed []
 	frame, err := json.Marshal(msg)
 	if err != nil {
 		log.Warn("[peek-map] marshal peer addr frame failed: %v", err)
+		return nil, false
+	}
+	return frame, true
+}
+
+func (h *peekMapHub) broadcastPeerAddrFrame(from, pID peer.ID, addrs, removed []string, netID, nodeName string) {
+	frame, ok := buildPeerAddrFrame(from, pID, addrs, removed, nodeName)
+	if !ok {
 		return
 	}
 	// skipMesh=true: a NAT mapping is only meaningful to peers attached to
@@ -2585,10 +2595,14 @@ func main() {
 		if peerAddrs == nil {
 			return
 		}
-		// Both values must be read while the peer is still registered: the
-		// cleanup below RemoveAuthenticated's and un-caches it, after which both
-		// would read empty.
+		// Wait for PSK authentication before recording/broadcasting endpoints:
+		// ConnectedF fires before the auth stream completes (when NetworkOf is
+		// ""), which would tag the record with "" and fan it out to every
+		// network. authSuccessReply re-invokes onPeerAddrChange once auth lands.
 		netID := aclFilter.NetworkOf(pID)
+		if !gone && pskEnabled && netID == "" {
+			return
+		}
 		nodeName := ""
 		if v, ok := peerInfoCache.Load(pID); ok {
 			if ci, ok := v.(clientNodeInfo); ok {
@@ -2606,6 +2620,44 @@ func main() {
 			}
 			hub.broadcastPeerAddrFrame(h.ID(), pID, addrs, removed, netID, nodeName)
 		}()
+	}
+	if hub != nil {
+		hub.onAuthSuccess = func(pID peer.ID) {
+			onPeerAddrChange(pID, h.Network().ConnsToPeer(pID), nil, false)
+		}
+		hub.onPeerJoin = func(joinPeer peer.ID, s network.Stream) {
+			if peerAddrs == nil || hub.isMesh(joinPeer) {
+				return
+			}
+			joinNet := ""
+			if pskEnabled {
+				joinNet = aclFilter.NetworkOf(joinPeer)
+				if joinNet == "" {
+					return
+				}
+			}
+			for _, e := range peerAddrs.Snapshot() {
+				if e == nil || len(e.Addrs) == 0 {
+					continue
+				}
+				if pskEnabled && e.NetworkID != joinNet {
+					continue
+				}
+				targetID, err := peer.Decode(e.PeerID)
+				if err != nil || targetID == "" || targetID == joinPeer {
+					continue
+				}
+				if h.Network().Connectedness(targetID) != network.Connected {
+					continue
+				}
+				if frame, ok := buildPeerAddrFrame(h.ID(), targetID, e.Addrs, nil, e.NodeName); ok {
+					_ = s.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					if _, werr := s.Write(frame); werr != nil {
+						return
+					}
+				}
+			}
+		}
 	}
 
 	// 8. Log peer connection/disconnection events.
@@ -3700,6 +3752,9 @@ func authSuccessReply(s network.Stream, e *pskEntry, h host.Host, hub *peekMapHu
 	// Announce this boot to the freshly authenticated client so it shows up in
 	// peer discovery instead of as an "Unnamed Node".
 	hub.publishBootInfo(h, nodeName, version.Version)
+	if hub != nil && hub.onAuthSuccess != nil {
+		hub.onAuthSuccess(remotePeer)
+	}
 }
 
 // authMismatch records a failed PSK attempt and applies progressive backoff / ban.
@@ -4176,6 +4231,9 @@ func makePeekMapHandler(h host.Host, hub *peekMapHub, nodeName string, acl *pskA
 			return
 		}
 
+		if hub != nil && hub.onPeerJoin != nil {
+			hub.onPeerJoin(remotePeer, s)
+		}
 		hub.register(remotePeer, s)
 		// Announce this boot node to the freshly connected client (and, since
 		// broadcast fans out to all clients, to everyone else too) so the boot

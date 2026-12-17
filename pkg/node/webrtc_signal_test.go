@@ -7,10 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
+	"sync"
 	"testing"
+	"time"
 
+	libp2p "github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	tpt "github.com/libp2p/go-libp2p/core/transport"
+	ma "github.com/multiformats/go-multiaddr"
+
+	"p2ptap/pkg/config"
 )
 
 // ---------------------------------------------------------------------------
@@ -233,5 +242,221 @@ func TestWebRTCSignalRecvSDPEOF(t *testing.T) {
 	st := &nodeSignalTransport{s: newSignalTestStream(nil)}
 	if _, _, err := st.RecvSDP(context.Background()); !errors.Is(err, io.EOF) {
 		t.Fatalf("RecvSDP on empty stream err = %v, want io.EOF", err)
+	}
+}
+
+// pipeMuxedStream adapts net.Conn to network.MuxedStream for deterministic tests.
+type pipeMuxedStream struct {
+	net.Conn
+}
+
+func (p pipeMuxedStream) CloseRead() error {
+	if tcp, ok := p.Conn.(interface{ CloseRead() error }); ok {
+		return tcp.CloseRead()
+	}
+	return p.Conn.Close()
+}
+
+func (p pipeMuxedStream) CloseWrite() error {
+	if tcp, ok := p.Conn.(interface{ CloseWrite() error }); ok {
+		return tcp.CloseWrite()
+	}
+	return p.Conn.Close()
+}
+
+func (p pipeMuxedStream) Reset() error                                       { return p.Conn.Close() }
+func (p pipeMuxedStream) ResetWithError(network.StreamErrorCode) error   { return p.Conn.Close() }
+
+// mockCapableConn simulates a negotiated WebRTC tpt.CapableConn between two
+// peers where OpenStream creates a pipe paired with the remote AcceptStream.
+type mockCapableConn struct {
+	localPeer  peer.ID
+	remotePeer peer.ID
+	remotePub  crypto.PubKey
+	localMA    ma.Multiaddr
+	remoteMA   ma.Multiaddr
+
+	peer     *mockCapableConn
+	acceptCh chan network.MuxedStream
+	closedCh chan struct{}
+	once     sync.Once
+}
+
+func newMockCapableConnPair(t *testing.T, idA, idB peer.ID, pubA, pubB crypto.PubKey) (*mockCapableConn, *mockCapableConn) {
+	t.Helper()
+	maA := ma.StringCast("/ip4/203.0.113.10/udp/50001/webrtc-direct")
+	maB := ma.StringCast("/ip4/198.51.100.20/udp/50002/webrtc-direct")
+	a := &mockCapableConn{
+		localPeer:  idA,
+		remotePeer: idB,
+		remotePub:  pubB,
+		localMA:    maA,
+		remoteMA:   maB,
+		acceptCh:   make(chan network.MuxedStream, 8),
+		closedCh:   make(chan struct{}),
+	}
+	b := &mockCapableConn{
+		localPeer:  idB,
+		remotePeer: idA,
+		remotePub:  pubA,
+		localMA:    maB,
+		remoteMA:   maA,
+		acceptCh:   make(chan network.MuxedStream, 8),
+		closedCh:   make(chan struct{}),
+	}
+	a.peer = b
+	b.peer = a
+	return a, b
+}
+
+func (c *mockCapableConn) OpenStream(ctx context.Context) (network.MuxedStream, error) {
+	if c.IsClosed() {
+		return nil, errors.New("conn closed")
+	}
+	left, right := net.Pipe()
+	select {
+	case c.peer.acceptCh <- pipeMuxedStream{Conn: right}:
+		return pipeMuxedStream{Conn: left}, nil
+	case <-c.peer.closedCh:
+		_ = left.Close()
+		_ = right.Close()
+		return nil, errors.New("remote conn closed")
+	case <-ctx.Done():
+		_ = left.Close()
+		_ = right.Close()
+		return nil, ctx.Err()
+	}
+}
+
+func (c *mockCapableConn) AcceptStream() (network.MuxedStream, error) {
+	select {
+	case s := <-c.acceptCh:
+		return s, nil
+	case <-c.closedCh:
+		return nil, errors.New("conn closed")
+	}
+}
+
+func (c *mockCapableConn) Close() error {
+	c.once.Do(func() { close(c.closedCh) })
+	return nil
+}
+
+func (c *mockCapableConn) CloseWithError(network.ConnErrorCode) error { return c.Close() }
+func (c *mockCapableConn) IsClosed() bool {
+	select {
+	case <-c.closedCh:
+		return true
+	default:
+		return false
+	}
+}
+func (c *mockCapableConn) As(any) bool                           { return false }
+func (c *mockCapableConn) LocalPeer() peer.ID                    { return c.localPeer }
+func (c *mockCapableConn) RemotePeer() peer.ID                   { return c.remotePeer }
+func (c *mockCapableConn) RemotePublicKey() crypto.PubKey        { return c.remotePub }
+func (c *mockCapableConn) LocalMultiaddr() ma.Multiaddr          { return c.localMA }
+func (c *mockCapableConn) RemoteMultiaddr() ma.Multiaddr         { return c.remoteMA }
+func (c *mockCapableConn) ConnState() network.ConnectionState    { return network.ConnectionState{Transport: "webrtc-direct"} }
+func (c *mockCapableConn) Scope() network.ConnScope              { return &network.NullScope{} }
+func (c *mockCapableConn) Transport() tpt.Transport              { return nil }
+
+func newMinimalTestNodeForSignal(t *testing.T) *Node {
+	t.Helper()
+	h, err := libp2p.New(libp2p.NoListenAddrs, libp2p.NoTransports)
+	if err != nil {
+		t.Fatalf("new libp2p host: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cfg := config.DefaultConfig()
+	n := &Node{
+		Host:           h,
+		Config:         cfg,
+		ctx:            ctx,
+		cancel:         cancel,
+		streamGateData: newStreamGate(maxStreamsPerPeerData),
+		Dispatcher:     NewStrategyDispatcher(h, "best_path"),
+	}
+	n.Dispatcher.node = n
+	return n
+}
+
+// TestRegisterWebRTCSignalConnAcceptsAndSeparatesStreams verifies the full
+// signaled WebRTC connection lifecycle:
+//   - AcceptStream loop runs and receives the remote side's outbound OpenStream
+//   - Outbound and inbound streams receive distinct streamRegistryKeys (no collision)
+//   - isDirectlyConnected and hasPeerConnection return true while active
+//   - Close cleans up active state and marks WebRTCSignaling status "down"
+func TestRegisterWebRTCSignalConnAcceptsAndSeparatesStreams(t *testing.T) {
+	nA := newMinimalTestNodeForSignal(t)
+	nB := newMinimalTestNodeForSignal(t)
+	idA, idB := nA.Host.ID(), nB.Host.ID()
+
+	var mu sync.Mutex
+	var streamsA, streamsB []network.Stream
+	_ = nA.Dispatcher
+	// Capture streams registered for each peer by wrapping handleStream behavior
+	// via Dispatcher inspection, then drive bidirectional writes.
+	connA, connB := newMockCapableConnPair(t, idA, idB, nA.Host.Peerstore().PubKey(idA), nB.Host.Peerstore().PubKey(idB))
+
+	nA.registerWebRTCSignalConn(idB, connA, network.DirOutbound)
+	nB.registerWebRTCSignalConn(idA, connB, network.DirInbound)
+
+	if !nA.isDirectlyConnected(idB) || !nB.isDirectlyConnected(idA) {
+		t.Fatalf("expected both peers to be reported isDirectlyConnected; A->B=%v B->A=%v",
+			nA.isDirectlyConnected(idB), nB.isDirectlyConnected(idA))
+	}
+	if !nA.hasPeerConnection(idB) || !nB.hasPeerConnection(idA) {
+		t.Fatalf("expected hasPeerConnection=true on both peers")
+	}
+	if st := nA.webRTCSignalStatusFor(idB); st != "up" {
+		t.Fatalf("webRTCSignalStatusFor(B) = %q, want %q", st, "up")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if psA := nA.Dispatcher.GetPeerStreams(idB); psA != nil {
+			streamsA = psA.GetAllStreams()
+		}
+		if psB := nB.Dispatcher.GetPeerStreams(idA); psB != nil {
+			streamsB = psB.GetAllStreams()
+		}
+		if len(streamsA) == 2 && len(streamsB) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(streamsA) != 2 || len(streamsB) != 2 {
+		t.Fatalf("expected 2 non-colliding streams (out+in) per peer, got A=%d B=%d", len(streamsA), len(streamsB))
+	}
+	keysA := map[string]bool{}
+	for _, s := range streamsA {
+		keysA[streamRegistryKey(s)] = true
+		if s.Protocol() != ProtocolID {
+			t.Fatalf("stream protocol = %q, want %q", s.Protocol(), ProtocolID)
+		}
+	}
+	if len(keysA) != 2 {
+		t.Fatalf("expected 2 distinct streamRegistryKeys on A, got %v", keysA)
+	}
+
+	_ = mu
+	nA.closeAllWebRTCSignalConns()
+	nB.closeAllWebRTCSignalConns()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !nA.isDirectlyConnected(idB) && nA.webRTCSignalStatusFor(idB) == "down" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if nA.isDirectlyConnected(idB) {
+		t.Fatal("expected isDirectlyConnected(B) == false after closeAllWebRTCSignalConns")
+	}
+	if got := nA.webRTCSignalStatusFor(idB); got != "down" {
+		t.Fatalf("expected status 'down' after close, got %q", got)
 	}
 }

@@ -241,9 +241,16 @@ type Node struct {
 	// relay-upgrade loop).
 	webRTCSignalFailAt sync.Map
 	// webRTCSignalStatus is the last WebRTC signaling outcome per peer
-	// ("up" | "failed"), surfaced to the WebUI. Missing means never attempted
-	// (or disabled).
+	// ("up" | "failed" | "down"), surfaced to the WebUI. Missing means never
+	// attempted (or disabled).
 	webRTCSignalStatus sync.Map
+	// webrtcSignalConns tracks active signaled WebRTC connections (outside the
+	// libp2p swarm) so isDirectlyConnected, Disconnect teardown, and Node.Close
+	// account for them properly.
+	webrtcSignalConnsMu sync.Mutex
+	webrtcSignalConns   map[peer.ID]*webrtcSignalConn
+	webrtcSignalSeq     atomic.Uint64
+	bootQUICTried       sync.Map
 	// relayControlHealth tracks failed relay-control handshakes per final target.
 	// It separates a candidate route from a verified working path and applies a
 	// target-level cooldown after repeated Circuit Relay ACL denials.
@@ -2825,6 +2832,10 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 
 					// Establish the boot-relay (relay-over-backbone) uplink.
 					node.maybeSpawnBootRelayUplink(pID)
+
+					// Ensure we also hold a QUIC connection to this boot when it
+					// advertises one, so boot observes our NAT-mapped QUIC endpoint.
+					go node.ensureBootQUICConnection(pID)
 				}()
 				return
 			}
@@ -2936,7 +2947,8 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 					return
 				}
 				if node.Host.Network().Connectedness(debounceID) == network.Connected ||
-					len(node.Host.Network().ConnsToPeer(debounceID)) > 0 {
+					len(node.Host.Network().ConnsToPeer(debounceID)) > 0 ||
+					node.hasActiveWebRTCSignalConn(debounceID) {
 					log.Debug("Peer %s recovered within debounce window, not purging", debounceID.String())
 					return
 				}
@@ -4720,6 +4732,7 @@ func (n *Node) Close() error {
 	for _, st := range ctrlStreams {
 		_ = st.Close()
 	}
+	n.closeAllWebRTCSignalConns()
 
 	n.stopRoamWatcher()
 

@@ -180,16 +180,64 @@ func (n *Node) relayUpgradeCandidates(now time.Time, flapWindow time.Duration) [
 	}
 	var out []peer.ID
 	for pid := range n.relayOnlyPeers {
-		if next, ok := n.relayUpgradeNext[pid]; ok && now.Before(next) {
+		if n.shouldSkipUpgradeLocked(pid, now, flapWindow) {
 			continue
 		}
-		// A success clears the failure backoff, so a peer whose direct path
-		// flaps would otherwise be redialled on every tick: each success runs
-		// PurgeCircuitStreams plus three pool invalidations, so the loop churns
-		// streams forever on a path that is only sometimes reachable. Hold such a
-		// peer back for a window after it last held direct, letting it ride the
-		// circuit relay in the meantime.
-		if last, ok := n.relayUpgradeLastDirect[pid]; ok && now.Sub(last) < flapWindow {
+		out = append(out, pid)
+	}
+	return out
+}
+
+func (n *Node) shouldSkipUpgradeLocked(pid peer.ID, now time.Time, flapWindow time.Duration) bool {
+	if next, ok := n.relayUpgradeNext[pid]; ok && now.Before(next) {
+		return true
+	}
+	if last, ok := n.relayUpgradeLastDirect[pid]; ok && now.Sub(last) < flapWindow {
+		return true
+	}
+	return false
+}
+
+// allDirectUpgradePeers returns every non-direct mesh peer eligible for
+// WebRTC signaling (circuit relay, boot relay, or overlay relay peers).
+func (n *Node) allDirectUpgradePeers() []peer.ID {
+	seen := make(map[peer.ID]struct{})
+	n.relayOnlyMu.RLock()
+	for pid := range n.relayOnlyPeers {
+		seen[pid] = struct{}{}
+	}
+	n.relayOnlyMu.RUnlock()
+
+	n.peerMeta.Range(func(k, _ any) bool {
+		pid, ok := k.(peer.ID)
+		if !ok || pid == "" || (n.Host != nil && pid == n.Host.ID()) || n.isBootstrapPeer(pid) {
+			return true
+		}
+		if !n.isDirectlyConnected(pid) && (n.relayHopForTarget(pid) != "" || n.hasPeerConnection(pid)) {
+			seen[pid] = struct{}{}
+		}
+		return true
+	})
+
+	out := make([]peer.ID, 0, len(seen))
+	for pid := range seen {
+		out = append(out, pid)
+	}
+	return out
+}
+
+// allDirectUpgradeCandidates returns relay-only AND boot/overlay-relayed peers
+// that are due for a direct-upgrade attempt (respecting backoff and flap windows).
+func (n *Node) allDirectUpgradeCandidates(now time.Time, flapWindow time.Duration) []peer.ID {
+	peers := n.allDirectUpgradePeers()
+	if len(peers) == 0 {
+		return nil
+	}
+	n.relayOnlyMu.RLock()
+	defer n.relayOnlyMu.RUnlock()
+	out := make([]peer.ID, 0, len(peers))
+	for _, pid := range peers {
+		if n.shouldSkipUpgradeLocked(pid, now, flapWindow) {
 			continue
 		}
 		out = append(out, pid)
