@@ -17,12 +17,8 @@ import (
 	"p2ptap/pkg/config"
 )
 
-// Regression test for a shipped crash: "panic: assignment to entry in nil map"
-// in noteRelayUpgradeResult, taken from a live Android build. relayUpgradeFails
-// and relayUpgradeNext are never allocated by NewNode, so the first failed
-// direct-upgrade of a relay-only peer wrote into a nil map and killed the whole
-// engine. Every path in this file must therefore survive a bare &Node{}, which
-// is also how the in-package tests construct a Node.
+// TestClaimMpRepairIsSingleflightPerPeer verifies concurrent repair triggers
+// cannot claim the same peer while a repair attempt is already reserved.
 func TestClaimMpRepairIsSingleflightPerPeer(t *testing.T) {
 	n := &Node{}
 	pid := peer.ID("12D3KooWMultipathRepairSingleflight1")
@@ -56,6 +52,12 @@ func TestClaimMpRepairIsSingleflightPerPeer(t *testing.T) {
 	}
 }
 
+// Regression test for a shipped crash: "panic: assignment to entry in nil map"
+// in noteRelayUpgradeResult, taken from a live Android build. relayUpgradeFails
+// and relayUpgradeNext are never allocated by NewNode, so the first failed
+// direct-upgrade of a relay-only peer wrote into a nil map and killed the whole
+// engine. Every path in this file must therefore survive a bare &Node{}, which
+// is also how the in-package tests construct a Node.
 func TestNoteRelayUpgradeResultOnBareNode(t *testing.T) {
 	n := &Node{}
 	pid := peer.ID("12D3KooWRelayOnlyPeerRegression01")
