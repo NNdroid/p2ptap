@@ -459,4 +459,15 @@ func TestRegisterWebRTCSignalConnAcceptsAndSeparatesStreams(t *testing.T) {
 	if got := nA.webRTCSignalStatusFor(idB); got != "down" {
 		t.Fatalf("expected status 'down' after close, got %q", got)
 	}
+
+	// Registration racing after shutdown has closed its gate must not publish
+	// a new connection or start another AcceptStream loop.
+	lateConn, _ := newMockCapableConnPair(t, idA, idB, nA.Host.Peerstore().PubKey(idA), nB.Host.Peerstore().PubKey(idB))
+	nA.registerWebRTCSignalConn(idB, lateConn, network.DirOutbound)
+	if !lateConn.IsClosed() {
+		t.Fatal("late WebRTC connection was not closed after shutdown")
+	}
+	if nA.hasActiveWebRTCSignalConn(idB) {
+		t.Fatal("late WebRTC connection was registered after shutdown")
+	}
 }
