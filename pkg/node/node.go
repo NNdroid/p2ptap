@@ -249,6 +249,12 @@ type Node struct {
 	// account for them properly.
 	webrtcSignalConnsMu sync.Mutex
 	webrtcSignalConns   map[peer.ID]*webrtcSignalConn
+	// webrtcSignalClosing is guarded by webrtcSignalConnsMu. It closes the
+	// registration gate before shutdown snapshots active connections.
+	webrtcSignalClosing bool
+	// webrtcSignalAcceptWG tracks AcceptStream loops independently of n.wg;
+	// inbound signal handlers can register loops while n.wg.Wait is starting.
+	webrtcSignalAcceptWG sync.WaitGroup
 	webrtcSignalSeq     atomic.Uint64
 	bootQUICTried       sync.Map
 	// relayControlHealth tracks failed relay-control handshakes per final target.
@@ -4832,6 +4838,7 @@ func (n *Node) Close() error {
 	// corrupting subsequent overlay setup.
 	wgDone := make(chan struct{})
 	go func() {
+		n.webrtcSignalAcceptWG.Wait()
 		n.wg.Wait()
 		if n.muxEngine != nil {
 			n.muxEngine.waitHandlers()
