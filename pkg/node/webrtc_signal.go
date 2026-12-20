@@ -241,6 +241,14 @@ func (n *Node) registerWebRTCSignalConn(pid peer.ID, conn tpt.CapableConn, dir n
 	}
 
 	n.webrtcSignalConnsMu.Lock()
+	if n.webrtcSignalClosing {
+		n.webrtcSignalConnsMu.Unlock()
+		_ = sc.Close()
+		return
+	}
+	// Add while holding the same mutex used to close registration. Once
+	// closeAllWebRTCSignalConns sets webrtcSignalClosing, no Add can race Wait.
+	n.webrtcSignalAcceptWG.Add(1)
 	if n.webrtcSignalConns == nil {
 		n.webrtcSignalConns = make(map[peer.ID]*webrtcSignalConn)
 	}
@@ -277,7 +285,6 @@ func (n *Node) registerWebRTCSignalConn(pid peer.ID, conn tpt.CapableConn, dir n
 	n.setWebRTCSignalStatus(pid, "up")
 
 	// Accept inbound DataChannel streams opened by the remote peer.
-	n.wg.Add(1)
 	go n.acceptWebRTCSignalStreams(pid, sc)
 
 	ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
@@ -321,7 +328,7 @@ func (n *Node) registerWebRTCSignalConn(pid peer.ID, conn tpt.CapableConn, dir n
 // sc until sc closes or the node shuts down, then clears the active entry so
 // future upgrade ticks can re-establish a dropped WebRTC link.
 func (n *Node) acceptWebRTCSignalStreams(pid peer.ID, sc *webrtcSignalConn) {
-	defer n.wg.Done()
+	defer n.webrtcSignalAcceptWG.Done()
 	defer n.unregisterWebRTCSignalConn(pid, sc, "down")
 	for {
 		if n.ctx.Err() != nil || sc.IsClosed() {
@@ -400,6 +407,10 @@ func (n *Node) hasActiveWebRTCSignalConn(pid peer.ID) bool {
 
 func (n *Node) closeAllWebRTCSignalConns() {
 	n.webrtcSignalConnsMu.Lock()
+	// Permanently close the registration gate before taking the snapshot. A
+	// handshake that finishes concurrently must close its new conn instead of
+	// publishing it after this shutdown pass.
+	n.webrtcSignalClosing = true
 	conns := make(map[peer.ID]*webrtcSignalConn, len(n.webrtcSignalConns))
 	for pid, sc := range n.webrtcSignalConns {
 		conns[pid] = sc
