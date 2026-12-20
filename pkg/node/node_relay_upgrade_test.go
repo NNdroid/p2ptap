@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,39 @@ import (
 // direct-upgrade of a relay-only peer wrote into a nil map and killed the whole
 // engine. Every path in this file must therefore survive a bare &Node{}, which
 // is also how the in-package tests construct a Node.
+func TestClaimMpRepairIsSingleflightPerPeer(t *testing.T) {
+	n := &Node{}
+	pid := peer.ID("12D3KooWMultipathRepairSingleflight1")
+	now := time.Now()
+
+	const callers = 64
+	var wg sync.WaitGroup
+	var claims atomic.Int32
+	start := make(chan struct{})
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if n.claimMpRepair(pid, now) {
+				claims.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := claims.Load(); got != 1 {
+		t.Fatalf("concurrent repair claims = %d, want exactly 1", got)
+	}
+
+	if n.claimMpRepair(pid, now.Add(time.Second)) {
+		t.Fatal("repair claim succeeded inside the reservation window")
+	}
+	if !n.claimMpRepair(pid, now.Add(mpRepairRetryInterval+time.Second)) {
+		t.Fatal("repair claim did not reopen after the reservation expired")
+	}
+}
+
 func TestNoteRelayUpgradeResultOnBareNode(t *testing.T) {
 	n := &Node{}
 	pid := peer.ID("12D3KooWRelayOnlyPeerRegression01")
