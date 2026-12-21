@@ -73,7 +73,17 @@ func TestPathReturnStaleBlackholeDetection(t *testing.T) {
 		t.Fatal("actively written path with zero return traffic must be stale")
 	}
 
-	// Return traffic arrives: not stale.
+	// A successful path-attributed echo is also return-path evidence, even
+	// when the application has sent no TAP payload in the reverse direction.
+	n.notePathProbeRx(p, path, time.Now())
+	if n.pathReturnStale(p, path, time.Now()) {
+		t.Fatal("successful echo probe must keep a one-way TAP path healthy")
+	}
+	if b, f, ok := n.pathRxStats(p, path); ok || b != 0 || f != 0 {
+		t.Fatalf("control probe must not inflate TAP RX stats: bytes=%d frames=%d ok=%v", b, f, ok)
+	}
+
+	// Return TAP traffic arrives: not stale.
 	n.recordPeerRxBytesOnPath(p, path, 100)
 	if n.pathReturnStale(p, path, time.Now()) {
 		t.Fatal("path with fresh return traffic must not be stale")
@@ -85,6 +95,7 @@ func TestPathReturnStaleBlackholeDetection(t *testing.T) {
 	tv.(*pathTxCounters).last.Store(time.Now().UnixNano())
 	rv, _ := n.pathRx.Load(pathKey{peer: p, path: path})
 	rv.(*pathRxCounters).last.Store(time.Now().Add(-2 * pathReturnStaleFor).UnixNano())
+	rv.(*pathRxCounters).probeLast.Store(time.Now().Add(-2 * pathReturnStaleFor).UnixNano())
 	if !n.pathReturnStale(p, path, time.Now()) {
 		t.Fatal("actively written path whose return went quiet must be stale")
 	}
