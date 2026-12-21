@@ -165,23 +165,17 @@ func (ps *PeerStreams) notePathSuccessUnderLock(s network.Stream) {
 	}
 }
 
-// ClearPathBreakers drops every per-path cooldown for this peer. Called from
-// the ping-pong keepalive on a successful end-to-end echo: a completed round
-// trip proves the peer is reachable, so a breaker armed by a transient write
-// failure must not keep exiling a now-healthy path. The old reset condition —
-// a successful WRITE on the path — could never fire while the path was cooling,
-// making the exponential cooldown self-sustaining even after the link recovered.
-// A path that is genuinely still dead re-arms its breaker on the next write
-// failure, so the worst case is one write deadline of extra latency, not a
-// pathBackoffMax exile.
-func (ps *PeerStreams) ClearPathBreakers() {
-	ps.writeMu.Lock()
-	if len(ps.pathBackoff) > 0 {
-		ps.pathBackoff = nil
+// ClearPathBreaker re-admits only the physical path that carried a
+// successful path-attributed probe. A peer-level echo must never clear
+// cooldowns for sibling connections.
+func (ps *PeerStreams) ClearPathBreaker(path string) {
+	if ps == nil || path == "" {
+		return
 	}
+	ps.writeMu.Lock()
+	delete(ps.pathBackoff, path)
 	ps.writeMu.Unlock()
 }
-
 // pathCoolingLocked reports whether the path carrying s is inside its
 // post-failure cooldown. Caller holds ps.writeMu.
 func (ps *PeerStreams) pathCoolingLocked(s network.Stream, now time.Time) bool {
