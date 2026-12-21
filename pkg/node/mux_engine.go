@@ -488,8 +488,17 @@ func (e *muxEngine) Send(target peer.ID, tag uint8, payload []byte) bool {
 
 // SendRecv sends a request mux frame and waits for a matching response.
 func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout time.Duration) ([]byte, error) {
+	resp, _, err := e.SendRecvWithPath(target, tag, payload, timeout)
+	return resp, err
+}
+
+// SendRecvWithPath performs SendRecv and returns the physical transport path
+// used by the exact stream that carried the request and response. The path is
+// intentionally the stream's RemoteMultiaddr: callers must not infer liveness
+// for sibling connections or synthetic overlay paths from a peer-level echo.
+func (e *muxEngine) SendRecvWithPath(target peer.ID, tag uint8, payload []byte, timeout time.Duration) ([]byte, string, error) {
 	if e == nil {
-		return nil, fmt.Errorf("mux engine is nil")
+		return nil, "", fmt.Errorf("mux engine is nil")
 	}
 	// Serialize only stream acquisition and the frame write. Waiting for a
 	// response while holding this mutex blocks every other control request to
@@ -499,14 +508,14 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 	m, lockErr := e.acquirePeerLockContext(ctx, target)
 	if lockErr != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("mux: request timeout (tag=%d, target=%s): %w", tag, target.ShortString(), ctx.Err())
+			return nil, "", fmt.Errorf("mux: request timeout (tag=%d, target=%s): %w", tag, target.ShortString(), ctx.Err())
 		}
-		return nil, lockErr
+		return nil, "", lockErr
 	}
 	s := e.getOrOpenLocked(ctx, target)
 	if s == nil {
 		e.releasePeerLock(target, m)
-		return nil, fmt.Errorf("mux: cannot open stream to %s", target.ShortString())
+		return nil, "", fmt.Errorf("mux: cannot open stream to %s", target.ShortString())
 	}
 
 	reqID := e.nextReqID.Add(1)
@@ -531,17 +540,17 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		// identity check so a concurrently replaced stream is never removed.
 		e.closeStreamIfCurrent(target, s)
 		e.releasePeerLock(target, m)
-		return nil, fmt.Errorf("mux: write request (tag=%d, target=%s): %w", tag, target.ShortString(), err)
+		return nil, "", fmt.Errorf("mux: write request (tag=%d, target=%s): %w", tag, target.ShortString(), err)
 	}
 	e.releasePeerLock(target, m)
 
 	select {
 	case resp, ok := <-sess.respCh:
 		if !ok {
-			return nil, fmt.Errorf("mux: stream closed while waiting for response (tag=%d, target=%s)", tag, target.ShortString())
+			return nil, "", fmt.Errorf("mux: stream closed while waiting for response (tag=%d, target=%s)", tag, target.ShortString())
 		}
 		removeSession()
-		return resp, nil
+		return resp, muxStreamPath(s), nil
 	case <-ctx.Done():
 		// Linearize timeout cleanup against response delivery. A valid response
 		// is removed from the map and placed on respCh while holding sessionsMu;
@@ -580,13 +589,13 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 			if cleanupLockErr == nil {
 				e.releasePeerLock(target, m)
 			}
-			return lateResp, nil
+			return lateResp, muxStreamPath(s), nil
 		}
 		if streamClosed {
 			if cleanupLockErr == nil {
 				e.releasePeerLock(target, m)
 			}
-			return nil, fmt.Errorf("mux: stream closed while waiting for response (tag=%d, target=%s)", tag, target.ShortString())
+			return nil, "", fmt.Errorf("mux: stream closed while waiting for response (tag=%d, target=%s)", tag, target.ShortString())
 		}
 		// Only invalidate the cached stream when we acquired the peer lock;
 		// otherwise a concurrent request may be using it. Session removal is
@@ -599,10 +608,20 @@ func (e *muxEngine) SendRecv(target peer.ID, tag uint8, payload []byte, timeout 
 		}
 
 		if ctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("mux: request timeout (tag=%d, target=%s): %w", tag, target.ShortString(), ctx.Err())
+			return nil, "", fmt.Errorf("mux: request timeout (tag=%d, target=%s): %w", tag, target.ShortString(), ctx.Err())
 		}
-		return nil, ctx.Err()
+		return nil, "", ctx.Err()
 	}
+}
+
+
+// muxStreamPath returns the remote transport address for a stream, or an
+// empty key when the stream has no usable connection metadata.
+func muxStreamPath(s network.Stream) string {
+	if s == nil || s.Conn() == nil || s.Conn().RemoteMultiaddr() == nil {
+		return ""
+	}
+	return s.Conn().RemoteMultiaddr().String()
 }
 
 func (e *muxEngine) closeLocked(target peer.ID) {

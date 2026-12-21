@@ -12,9 +12,8 @@ import (
 
 // Tests for the connectivity-recovery fixes:
 //
-//   - ClearPathBreakers: an echo round trip re-admits a path the exponential
-//     per-path breaker was still exiling (the old reset condition — a
-//     successful WRITE — could never fire while the path was cooling).
+//   - ClearPathBreaker: an echo round trip re-admits only the physical path
+//     carrying that probe; sibling paths retain independent cooldowns.
 //   - pathReturnStale: the return-side blackhole signal that feeds the DWRR
 //     weight demotion.
 //   - filterRecentlyFailedAddrs: direct addresses of a fully-failed dial are
@@ -26,31 +25,36 @@ import (
 
 const recoveryTestWANMA = "/ip4/203.0.113.7/tcp/4001" // TEST-NET-3, WAN tier
 
-func TestClearPathBreakersReadmitsCoolingPath(t *testing.T) {
+func TestClearPathBreakerOnlyReadmitsProbedPath(t *testing.T) {
 	ps := NewPeerStreams(peer.ID("breaker-clear"))
-	s := &pathTestStream{ma: mustMA(recoveryTestWANMA), remotePeer: peer.ID("breaker-clear")}
+	probed := &pathTestStream{ma: mustMA(recoveryTestWANMA), remotePeer: peer.ID("breaker-clear")}
+	sibling := &pathTestStream{ma: mustMA("/ip4/203.0.113.8/tcp/4001"), remotePeer: peer.ID("breaker-clear")}
 
 	ps.writeMu.Lock()
-	ps.notePathFailureUnderLock(s, time.Now())
-	ps.notePathFailureUnderLock(s, time.Now().Add(3*time.Second)) // escalate to 4s
-	cooling := ps.pathCoolingLocked(s, time.Now().Add(6*time.Second))
+	ps.notePathFailureUnderLock(probed, time.Now())
+	ps.notePathFailureUnderLock(probed, time.Now().Add(3*time.Second))
+	ps.notePathFailureUnderLock(sibling, time.Now())
 	ps.writeMu.Unlock()
-	if !cooling {
-		t.Fatal("path should be cooling after repeated failures")
+
+	ps.ClearPathBreaker(recoveryTestWANMA)
+	ps.writeMu.Lock()
+	probedCooling := ps.pathCoolingLocked(probed, time.Now().Add(time.Second))
+	siblingCooling := ps.pathCoolingLocked(sibling, time.Now().Add(time.Second))
+	ps.writeMu.Unlock()
+	if probedCooling {
+		t.Fatal("the path that carried the successful probe must be re-admitted")
 	}
-
-	ps.ClearPathBreakers()
-	ps.writeMu.Lock()
-	stillCooling := ps.pathCoolingLocked(s, time.Now().Add(7*time.Second))
-	ps.writeMu.Unlock()
-	if stillCooling {
-		t.Fatal("ClearPathBreakers must re-admit the path immediately")
+	if !siblingCooling {
+		t.Fatal("a sibling path must retain its independent cooldown")
 	}
 }
 
-func TestClearPathBreakersNilSafe(t *testing.T) {
-	ps := NewPeerStreams(peer.ID("breaker-empty"))
-	ps.ClearPathBreakers() // must not panic with no breakers armed
+func TestClearPathBreakerNilAndEmptySafe(t *testing.T) {
+	var ps *PeerStreams
+	ps.ClearPathBreaker(recoveryTestWANMA)
+	ps = NewPeerStreams(peer.ID("breaker-empty"))
+	ps.ClearPathBreaker("")
+	ps.ClearPathBreaker(recoveryTestWANMA) // no breaker armed; must be a no-op
 }
 
 func TestPathReturnStaleBlackholeDetection(t *testing.T) {
@@ -273,6 +277,6 @@ func TestScheduleStreamRepairSkipsBareDispatcher(t *testing.T) {
 	if armed(sd) == 0 {
 		t.Fatal("dispatcher with a node must arm the repair")
 	}
-	sd.ClearPathBreakers(peer.ID("nilctx")) // nil-safe read path while armed
+	sd.ClearPathBreaker(peer.ID("nilctx"), recoveryTestWANMA) // nil-safe read path while armed
 	time.Sleep(3 * streamRepairDelay)
 }
