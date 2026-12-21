@@ -555,12 +555,13 @@ func (n *Node) repairMultipathPaths(pid peer.ID) {
 	if pid == "" || pid == n.Host.ID() {
 		return
 	}
-	n.mpRepairMu.Lock()
-	if n.mpRepairNext != nil && time.Now().Before(n.mpRepairNext[pid]) {
-		n.mpRepairMu.Unlock()
+	// Claim this peer's repair slot before doing any address discovery or
+	// dialing. Stream failures can call this concurrently; checking the
+	// cooldown and publishing it only after dialing allowed every caller to
+	// pass the check and launch a duplicate repair wave.
+	if !n.claimMpRepair(pid, time.Now()) {
 		return
 	}
-	n.mpRepairMu.Unlock()
 
 	// Candidate paths are every dialable address the peer advertises — direct AND
 	// circuit-relay. A peer behind two boots carries two /p2p-circuit addrs; a
@@ -669,6 +670,24 @@ func (n *Node) dialPeerToAddr(ctx context.Context, p peer.ID, addr multiaddr.Mul
 		return err
 	}
 	return nil
+}
+
+// claimMpRepair atomically reserves one repair attempt for pid. The short
+// reservation is installed before any network work, so concurrent callers
+// cannot all observe an expired cooldown and launch duplicate dial waves.
+func (n *Node) claimMpRepair(pid peer.ID, now time.Time) bool {
+	n.mpRepairMu.Lock()
+	defer n.mpRepairMu.Unlock()
+	if n.mpRepairNext != nil {
+		if next, ok := n.mpRepairNext[pid]; ok && now.Before(next) {
+			return false
+		}
+	}
+	if n.mpRepairNext == nil {
+		n.mpRepairNext = make(map[peer.ID]time.Time, 8)
+	}
+	n.mpRepairNext[pid] = now.Add(mpRepairRetryInterval)
+	return true
 }
 
 // setMpRepairNext records the next allowed repair attempt for pid.
