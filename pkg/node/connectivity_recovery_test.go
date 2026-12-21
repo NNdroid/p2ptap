@@ -277,6 +277,6 @@ func TestScheduleStreamRepairSkipsBareDispatcher(t *testing.T) {
 	if armed(sd) == 0 {
 		t.Fatal("dispatcher with a node must arm the repair")
 	}
-	sd.ClearPathBreakers(peer.ID("nilctx")) // nil-safe read path while armed
+	sd.ClearPathBreaker(peer.ID("nilctx"), recoveryTestWANMA) // nil-safe read path while armed
 	time.Sleep(3 * streamRepairDelay)
 }
