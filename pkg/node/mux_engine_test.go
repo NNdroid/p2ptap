@@ -20,9 +20,10 @@ import (
 
 // netStream wraps a net.Conn and implements network.Stream.
 type netStream struct {
-	conn    net.Conn
-	id      string
-	protoID protocol.ID
+	conn       net.Conn
+	id         string
+	protoID    protocol.ID
+	remoteAddr ma.Multiaddr
 }
 
 type resetTrackingStream struct {
@@ -55,12 +56,13 @@ func (s *netStream) ID() string                                     { return s.i
 func (s *netStream) Protocol() protocol.ID                          { return s.protoID }
 func (s *netStream) SetProtocol(id protocol.ID) error               { s.protoID = id; return nil }
 func (s *netStream) Stat() network.Stats                            { return network.Stats{} }
-func (s *netStream) Conn() network.Conn                             { return &netConn{conn: s.conn} }
+func (s *netStream) Conn() network.Conn                             { return &netConn{conn: s.conn, remoteAddr: s.remoteAddr} }
 func (s *netStream) Scope() network.StreamScope                     { return &network.NullScope{} }
 
 // netConn wraps a net.Conn and implements network.Conn.
 type netConn struct {
-	conn net.Conn
+	conn       net.Conn
+	remoteAddr ma.Multiaddr
 }
 
 func (c *netConn) Close() error                                      { return c.conn.Close() }
@@ -69,7 +71,7 @@ func (c *netConn) RemotePeer() peer.ID                               { return ""
 func (c *netConn) RemotePublicKey() ic.PubKey                        { return nil }
 func (c *netConn) ConnState() network.ConnectionState                { return network.ConnectionState{} }
 func (c *netConn) LocalMultiaddr() ma.Multiaddr                      { return nil }
-func (c *netConn) RemoteMultiaddr() ma.Multiaddr                     { return nil }
+func (c *netConn) RemoteMultiaddr() ma.Multiaddr                     { return c.remoteAddr }
 func (c *netConn) Stat() network.ConnStats                           { return network.ConnStats{} }
 func (c *netConn) Scope() network.ConnScope                          { return &network.NullScope{} }
 func (c *netConn) CloseWithError(_ network.ConnErrorCode) error      { return nil }
@@ -255,6 +257,59 @@ func TestMuxEngineSendRecv(t *testing.T) {
 	want := append([]byte("resp:"), request...)
 	if string(resp) != string(want) {
 		t.Errorf("response = %q, want %q", resp, want)
+	}
+}
+
+
+func TestMuxEngineSendRecvWithPathReturnsRequestStreamPath(t *testing.T) {
+	target := peer.ID("path-attribution-peer")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pipeA, pipeB := net.Pipe()
+	defer pipeA.Close()
+	defer pipeB.Close()
+
+	const path = "/ip4/198.51.100.23/tcp/4001"
+	remoteAddr, err := ma.NewMultiaddr(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &netStream{
+		conn:       pipeA,
+		id:         "path-attribution",
+		protoID:    mux.ControlProtocolID,
+		remoteAddr: remoteAddr,
+	}
+	eng := newMuxEngine(&Node{ctx: ctx})
+	eng.mu.Lock()
+	eng.streams[target] = s
+	eng.mu.Unlock()
+
+	go eng.handleStream(s, target)
+	go func() {
+		buf := make([]byte, maxFrameLen+mux.HeaderLen)
+		for {
+			tag, dir, reqID, payload, readErr := mux.ReadFrame(pipeB, buf)
+			if readErr != nil {
+				return
+			}
+			if dir != mux.DirRequest {
+				continue
+			}
+			_, _ = mux.WriteFrame(pipeB, tag, mux.DirResponse, reqID, append([]byte("echo:"), payload...))
+		}
+	}()
+
+	resp, gotPath, err := eng.SendRecvWithPath(target, mux.TagEcho, []byte("probe"), 2*time.Second)
+	if err != nil {
+		t.Fatalf("SendRecvWithPath error: %v", err)
+	}
+	if string(resp) != "echo:probe" {
+		t.Fatalf("response = %q, want %q", resp, "echo:probe")
+	}
+	if gotPath != path {
+		t.Fatalf("path = %q, want request stream path %q", gotPath, path)
 	}
 }
 
