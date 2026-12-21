@@ -593,15 +593,15 @@ func (sd *StrategyDispatcher) GetPeerStreams(pID peer.ID) *PeerStreams {
 	return sd.peerMap[pID]
 }
 
-// ClearPathBreakers drops every per-path cooldown for target (see
-// PeerStreams.ClearPathBreakers). Safe on a nil dispatcher or an unknown peer —
-// keepalive probes run against peers the strategy layer may never have seen.
-func (sd *StrategyDispatcher) ClearPathBreakers(target peer.ID) {
-	if sd == nil || target == "" {
+// ClearPathBreaker re-admits only the physical path used by a successful
+// path-attributed probe. Peer-level reachability is not evidence that sibling
+// multipath connections have recovered.
+func (sd *StrategyDispatcher) ClearPathBreaker(target peer.ID, path string) {
+	if sd == nil || target == "" || path == "" {
 		return
 	}
 	if ps := sd.GetPeerStreams(target); ps != nil {
-		ps.ClearPathBreakers()
+		ps.ClearPathBreaker(path)
 	}
 }
 
