@@ -12,9 +12,8 @@ import (
 
 // Tests for the connectivity-recovery fixes:
 //
-//   - ClearPathBreakers: an echo round trip re-admits a path the exponential
-//     per-path breaker was still exiling (the old reset condition — a
-//     successful WRITE — could never fire while the path was cooling).
+//   - ClearPathBreaker: an echo round trip re-admits only the physical path
+//     carrying that probe; sibling paths retain independent cooldowns.
 //   - pathReturnStale: the return-side blackhole signal that feeds the DWRR
 //     weight demotion.
 //   - filterRecentlyFailedAddrs: direct addresses of a fully-failed dial are
