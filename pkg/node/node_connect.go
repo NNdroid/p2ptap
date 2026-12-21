@@ -1656,17 +1656,19 @@ func (n *Node) pingPongProbePeer(pid peer.ID) {
 
 	// Try the unified mux control channel first.
 	muxSucceeded := false
+	echoPath := ""
 	if n.muxEngine != nil {
 		frame := make([]byte, 4+len(pingPayload))
 		binary.BigEndian.PutUint32(frame[:4], uint32(len(pingPayload)))
 		copy(frame[4:], pingPayload)
 		start := time.Now()
-		resp, err := n.muxEngine.SendRecv(pid, mux.TagEcho, frame, pingPongReadTimeout)
+		resp, path, err := n.muxEngine.SendRecvWithPath(pid, mux.TagEcho, frame, pingPongReadTimeout)
 		rtt := time.Since(start)
 		if err == nil && len(resp) >= 8 {
 			rn := binary.BigEndian.Uint32(resp[:4])
 			if rn >= 4 && bytes.Equal(resp[4:4+min(4, rn)], pingPayload) {
 				measuredRTT = rtt
+				echoPath = path
 				muxSucceeded = true
 				log.Debug("Ping-pong OK (mux) for %s RTT=%dms", pid.String(), rtt.Milliseconds())
 			}
@@ -1677,6 +1679,8 @@ func (n *Node) pingPongProbePeer(pid peer.ID) {
 	if !muxSucceeded {
 		// Legacy fallback: reuse the persistent echo stream.
 		ok = n.echoPool.WithStream(pid, func(s network.Stream) error {
+			// Attribute the successful echo to the exact transport carrying this stream.
+			echoPath = muxStreamPath(s)
 			// Exclude stream lookup/opening from the wire RTT. Cold connection setup
 			// is a separate availability metric, not round-trip latency.
 			start := time.Now()
@@ -1713,12 +1717,10 @@ func (n *Node) pingPongProbePeer(pid peer.ID) {
 		}
 		n.notePeerRx(pid)
 		n.clearRelayControlFailure(pid)
-		// A completed echo round trip is end-to-end proof the peer is reachable.
-		// Clear the strategy layer's per-path breakers so a path armed by a
-		// transient write failure is re-admitted now instead of serving out its
-		// exponential cooldown (which only a successful WRITE could reset, and
-		// no write can succeed while the path is cooling).
-		n.Dispatcher.ClearPathBreakers(pid)
+		// A completed echo proves only the transport carrying this control
+		// stream is alive. Re-admit that exact physical path; never clear
+		// cooldowns for sibling multipath connections or synthetic overlay paths.
+		n.Dispatcher.ClearPathBreaker(pid, echoPath)
 		return
 	}
 
