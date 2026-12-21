@@ -1716,6 +1716,10 @@ func (n *Node) pingPongProbePeer(pid peer.ID) {
 			c.Store(0)
 		}
 		n.notePeerRx(pid)
+		// A successful mux/legacy echo is explicit return-path evidence. Record
+		// it against the exact transport carrying the response, independently
+		// from TAP payload counters and without clearing sibling path breakers.
+		n.notePathProbeRx(pid, echoPath, time.Now())
 		n.clearRelayControlFailure(pid)
 		// A completed echo proves only the transport carrying this control
 		// stream is alive. Re-admit that exact physical path; never clear
