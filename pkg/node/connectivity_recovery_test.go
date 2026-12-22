@@ -201,7 +201,7 @@ func TestPathProbeStateIsSeparateAndExpiresSafely(t *testing.T) {
 		defer wg.Done()
 		<-start
 		for j := 0; j < 500; j++ {
-			n.pruneStalePathProbeRx(now.Add(pathProbeStateTTL + time.Second))
+			n.pruneStalePathProbeRx(now.Add(pathProbeStateTTL - time.Second))
 		}
 	}()
 	close(start)
