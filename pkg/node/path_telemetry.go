@@ -222,7 +222,9 @@ func (n *Node) notePathProbeRx(p peer.ID, path string, now time.Time) {
 			state.mu.Unlock()
 			continue
 		}
-		state.last = now.UnixNano()
+		if stamp := now.UnixNano(); stamp > state.last {
+			state.last = stamp
+		}
 		state.mu.Unlock()
 		break
 	}
