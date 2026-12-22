@@ -104,7 +104,14 @@ func TestPathReturnStaleBlackholeDetection(t *testing.T) {
 	tv.(*pathTxCounters).last.Store(time.Now().UnixNano())
 	rv, _ := n.pathRx.Load(pathKey{peer: p, path: path})
 	rv.(*pathRxCounters).last.Store(time.Now().Add(-2 * pathReturnStaleFor).UnixNano())
-	rv.(*pathRxCounters).probeLast.Store(time.Now().Add(-2 * pathReturnStaleFor).UnixNano())
+	probeStateValue, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path})
+	if !ok {
+		t.Fatal("successful probe must have separate liveness state")
+	}
+	probeState := probeStateValue.(*pathProbeState)
+	probeState.mu.Lock()
+	probeState.last = time.Now().Add(-2 * pathReturnStaleFor).UnixNano()
+	probeState.mu.Unlock()
 	if !n.pathReturnStale(p, path, time.Now()) {
 		t.Fatal("actively written path whose return went quiet must be stale")
 	}
@@ -152,7 +159,79 @@ func TestMultipathWeightDemotesBlackholePath(t *testing.T) {
 	}
 }
 
-func TestFilterRecentlyFailedAddrs(t *testing.T) {
+
+
+func TestPathProbeStateIsSeparateAndExpiresSafely(t *testing.T) {
+	n := &Node{}
+	p := peer.ID("probe-lifecycle")
+	path := recoveryTestWANMA
+	now := time.Now()
+
+	n.notePathProbeRx(p, path, now)
+	if _, ok := n.pathRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("probe-only state must not allocate a TAP RX counter entry")
+	}
+	if got := len(n.attributedPathsIndex()[p]); got != 0 {
+		t.Fatalf("probe-only path must not be attributed, got %d paths", got)
+	}
+
+	// Expired probe-only state is reclaimable.
+	n.pruneStalePathProbeRx(now.Add(pathProbeStateTTL + time.Second))
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("expired probe-only state must be removed")
+	}
+
+	// Refresh and cleanup may race. A successful refresh must either remain
+	// published with its fresh timestamp or be retried onto a new entry.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 500; j++ {
+				n.notePathProbeRx(p, path, now.Add(time.Duration(i*500+j)*time.Millisecond))
+			}
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for j := 0; j < 500; j++ {
+			n.pruneStalePathProbeRx(now.Add(pathProbeStateTTL + time.Second))
+		}
+	}()
+	close(start)
+	wg.Wait()
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); !ok {
+		t.Fatal("concurrent refresh must not be lost to stale cleanup")
+	}
+
+	// Peer retirement owns all telemetry lifetimes, including probe-only state.
+	n.forgetPeerTelemetry(p)
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("peer telemetry cleanup must remove probe-only state")
+	}
+}
+
+func TestPathProbeCleanupPreservesPayloadCounters(t *testing.T) {
+	n := &Node{}
+	p := peer.ID("probe-preserve-payload")
+	path := recoveryTestWANMA
+	n.recordPeerRxBytesOnPathAt(p, path, 1234, time.Now().Add(-24*time.Hour))
+	n.notePathProbeRx(p, path, time.Now().Add(-24*time.Hour))
+
+	n.pruneStalePathProbeRx(time.Now())
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("expired probe evidence should be removed")
+	}
+	if bytes, frames, ok := n.pathRxStats(p, path); !ok || bytes != 1234 || frames != 1 {
+		t.Fatalf("payload counters must survive probe cleanup: bytes=%d frames=%d ok=%v", bytes, frames, ok)
+	}
+}
+\nfunc TestFilterRecentlyFailedAddrs(t *testing.T) {
 	n := &Node{}
 	p := peer.ID("dialfail")
 	direct := mustMA("/ip4/203.0.113.8/tcp/4001")
