@@ -313,11 +313,20 @@ func transportPriorityLabel(score int) string {
 func (n *Node) attributedPathsIndex() map[peer.ID][]string {
 	idx := make(map[peer.ID][]string)
 	seen := make(map[pathKey]struct{})
-	collect := func(m *sync.Map) {
-		m.Range(func(k, _ any) bool {
+	collect := func(m *sync.Map, requirePayload bool) {
+		m.Range(func(k, v any) bool {
 			pk, ok := k.(pathKey)
 			if !ok || pk.path == "" {
 				return true
+			}
+			// pathRx also holds control-probe liveness timestamps. A probe-only
+			// entry is not traffic attribution and must not create a historical
+			// zero-byte path row in the operator's per-path metrics.
+			if requirePayload {
+				c, ok := v.(*pathRxCounters)
+				if !ok || c.frames.Load() == 0 {
+					return true
+				}
 			}
 			if _, dup := seen[pk]; dup {
 				return true
@@ -327,8 +336,8 @@ func (n *Node) attributedPathsIndex() map[peer.ID][]string {
 			return true
 		})
 	}
-	collect(&n.pathRx)
-	collect(&n.pathTx)
+	collect(&n.pathRx, true)
+	collect(&n.pathTx, false)
 	return idx
 }
 
