@@ -96,10 +96,23 @@ type pathRxCounters struct {
 	// last is the unix-nano time of the most recent inbound TAP frame (0 = never).
 	// One atomic store per frame on the RX hot path.
 	last atomic.Int64
-	// probeLast is the most recent successful path-attributed control echo.
-	// It contributes to liveness, but never to TAP byte/frame accounting.
-	probeLast atomic.Int64
 }
+
+// pathProbeState is control-plane return-path evidence. The mutex makes
+// expiration and refresh linearizable: a refresher that raced with deletion
+// detects that its state pointer is no longer published and retries.
+type pathProbeState struct {
+	mu   sync.Mutex
+	last int64
+}
+
+// pathProbeStateTTL bounds probe-only path retention. A path with real TAP
+// traffic is tracked separately and its cumulative counters are never aged out.
+const pathProbeStateTTL = 10 * time.Minute
+
+// pathProbeSweepEvery amortizes cleanup over successful probes rather than
+// scanning the map on every keepalive response.
+const pathProbeSweepEvery = 128
 
 // pathTxCounters is the per-path outbound TAP-payload accounting.
 type pathTxCounters struct {
@@ -143,14 +156,17 @@ func (n *Node) pathReturnStale(p peer.ID, path string, now time.Time) bool {
 		// comes back.
 		return false
 	}
-	rxv, ok := n.pathRx.Load(pathKey{peer: p, path: path})
-	if !ok {
-		return true
+	rxLast := int64(0)
+	if rxv, ok := n.pathRx.Load(pathKey{peer: p, path: path}); ok {
+		rxLast = rxv.(*pathRxCounters).last.Load()
 	}
-	rx := rxv.(*pathRxCounters)
-	rxLast := rx.last.Load()
-	if probeLast := rx.probeLast.Load(); probeLast > rxLast {
-		rxLast = probeLast
+	if pv, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		probe := pv.(*pathProbeState)
+		probe.mu.Lock()
+		if probe.last > rxLast {
+			rxLast = probe.last
+		}
+		probe.mu.Unlock()
 	}
 	if rxLast == 0 {
 		return true
@@ -194,11 +210,50 @@ func (n *Node) notePathProbeRx(p peer.ID, path string, now time.Time) {
 		return
 	}
 	k := pathKey{peer: p, path: path}
-	v, ok := n.pathRx.Load(k)
-	if !ok {
-		v, _ = n.pathRx.LoadOrStore(k, &pathRxCounters{})
+	for {
+		v, ok := n.pathProbeRx.Load(k)
+		if !ok {
+			v, _ = n.pathProbeRx.LoadOrStore(k, &pathProbeState{})
+		}
+		state := v.(*pathProbeState)
+		state.mu.Lock()
+		current, exists := n.pathProbeRx.Load(k)
+		if !exists || current != state {
+			state.mu.Unlock()
+			continue
+		}
+		state.last = now.UnixNano()
+		state.mu.Unlock()
+		break
 	}
-	v.(*pathRxCounters).probeLast.Store(now.UnixNano())
+	if n.pathProbeSweep.Add(1)%pathProbeSweepEvery == 0 {
+		n.pruneStalePathProbeRx(now)
+	}
+}
+
+// pruneStalePathProbeRx removes only expired control-only state. It never
+// touches pathRx/pathTx payload counters. The map identity check under the
+// entry mutex prevents a concurrent refresher from updating an unpublished
+// object after the sweeper has removed it.
+func (n *Node) pruneStalePathProbeRx(now time.Time) {
+	cutoff := now.Add(-pathProbeStateTTL).UnixNano()
+	n.pathProbeRx.Range(func(k, v any) bool {
+		key, ok := k.(pathKey)
+		if !ok {
+			return true
+		}
+		state, ok := v.(*pathProbeState)
+		if !ok {
+			return true
+		}
+		state.mu.Lock()
+		current, exists := n.pathProbeRx.Load(key)
+		if exists && current == state && state.last <= cutoff {
+			n.pathProbeRx.Delete(key)
+		}
+		state.mu.Unlock()
+		return true
+	})
 }
 
 // pathRxStats returns the accumulated (bytes, frames) received on one path.
@@ -277,6 +332,12 @@ func (n *Node) forgetPeerTelemetry(p peer.ID) {
 	n.pathRx.Range(func(k, _ any) bool {
 		if pk, ok := k.(pathKey); ok && pk.peer == p {
 			n.pathRx.Delete(k)
+		}
+		return true
+	})
+	n.pathProbeRx.Range(func(k, _ any) bool {
+		if pk, ok := k.(pathKey); ok && pk.peer == p {
+			n.pathProbeRx.Delete(k)
 		}
 		return true
 	})
