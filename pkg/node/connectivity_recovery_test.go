@@ -160,8 +160,6 @@ func TestMultipathWeightDemotesBlackholePath(t *testing.T) {
 	}
 }
 
-
-
 func TestPathProbeStateIsSeparateAndExpiresSafely(t *testing.T) {
 	n := &Node{}
 	p := peer.ID("probe-lifecycle")
@@ -232,7 +230,8 @@ func TestPathProbeCleanupPreservesPayloadCounters(t *testing.T) {
 		t.Fatalf("payload counters must survive probe cleanup: bytes=%d frames=%d ok=%v", bytes, frames, ok)
 	}
 }
-\nfunc TestFilterRecentlyFailedAddrs(t *testing.T) {
+
+func TestFilterRecentlyFailedAddrs(t *testing.T) {
 	n := &Node{}
 	p := peer.ID("dialfail")
 	direct := mustMA("/ip4/203.0.113.8/tcp/4001")
