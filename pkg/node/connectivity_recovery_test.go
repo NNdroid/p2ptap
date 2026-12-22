@@ -83,6 +83,15 @@ func TestPathReturnStaleBlackholeDetection(t *testing.T) {
 		t.Fatalf("control probe must not inflate TAP RX stats: bytes=%d frames=%d ok=%v", b, f, ok)
 	}
 
+	// A probe-only path is liveness state, not a traffic-attributed path row.
+	probeOnlyPath := "/ip4/198.51.100.99/tcp/4001"
+	n.notePathProbeRx(p, probeOnlyPath, time.Now())
+	for _, got := range n.attributedPathsIndex()[p] {
+		if got == probeOnlyPath {
+			t.Fatal("probe-only path must not appear in traffic attribution index")
+		}
+	}
+
 	// Return TAP traffic arrives: not stale.
 	n.recordPeerRxBytesOnPath(p, path, 100)
 	if n.pathReturnStale(p, path, time.Now()) {
