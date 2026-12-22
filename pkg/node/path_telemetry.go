@@ -93,10 +93,12 @@ func (n *Node) relayPathKeyFor(viaPeer peer.ID) string {
 type pathRxCounters struct {
 	bytes  atomic.Uint64
 	frames atomic.Uint64
-	// last is the unix-nano time of the most recent frame attributed to this
-	// path (0 = never). One atomic store per frame on the RX hot path; read by
-	// pathReturnStale for blackhole demotion.
+	// last is the unix-nano time of the most recent inbound TAP frame (0 = never).
+	// One atomic store per frame on the RX hot path.
 	last atomic.Int64
+	// probeLast is the most recent successful path-attributed control echo.
+	// It contributes to liveness, but never to TAP byte/frame accounting.
+	probeLast atomic.Int64
 }
 
 // pathTxCounters is the per-path outbound TAP-payload accounting.
@@ -145,7 +147,11 @@ func (n *Node) pathReturnStale(p peer.ID, path string, now time.Time) bool {
 	if !ok {
 		return true
 	}
-	rxLast := rxv.(*pathRxCounters).last.Load()
+	rx := rxv.(*pathRxCounters)
+	rxLast := rx.last.Load()
+	if probeLast := rx.probeLast.Load(); probeLast > rxLast {
+		rxLast = probeLast
+	}
 	if rxLast == 0 {
 		return true
 	}
@@ -180,6 +186,21 @@ func (n *Node) recordPeerRxBytesOnPathAt(p peer.ID, path string, nBytes int, now
 	c.last.Store(now.UnixNano())
 }
 
+// notePathProbeRx records a successful control-plane round trip on exactly one
+// physical path. It updates return-path liveness without inflating TAP RX
+// counters, which must remain payload-only for telemetry and throughput stats.
+func (n *Node) notePathProbeRx(p peer.ID, path string, now time.Time) {
+	if path == "" {
+		return
+	}
+	k := pathKey{peer: p, path: path}
+	v, ok := n.pathRx.Load(k)
+	if !ok {
+		v, _ = n.pathRx.LoadOrStore(k, &pathRxCounters{})
+	}
+	v.(*pathRxCounters).probeLast.Store(now.UnixNano())
+}
+
 // pathRxStats returns the accumulated (bytes, frames) received on one path.
 func (n *Node) pathRxStats(p peer.ID, path string) (bytes, frames uint64, ok bool) {
 	if path == "" {
@@ -190,7 +211,11 @@ func (n *Node) pathRxStats(p peer.ID, path string) (bytes, frames uint64, ok boo
 		return 0, 0, false
 	}
 	c := v.(*pathRxCounters)
-	return c.bytes.Load(), c.frames.Load(), true
+	frames = c.frames.Load()
+	if frames == 0 {
+		return 0, 0, false
+	}
+	return c.bytes.Load(), frames, true
 }
 
 // recordPeerTxBytesOnPath attributes a successfully-written outbound TAP payload
