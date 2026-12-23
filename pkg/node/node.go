@@ -679,6 +679,10 @@ type Node struct {
 	// pathRx attributes accepted inbound TAP payload to the path it arrived on
 	// (pathKey → *pathRxCounters), for the per-path telemetry breakdown.
 	pathRx sync.Map
+	// pathProbeRx stores control-plane return-path evidence separately from TAP
+	// payload counters. Its entries are independently aged and safely reclaimed.
+	pathProbeRx    sync.Map // pathKey -> *pathProbeState
+	pathProbeSweep atomic.Uint64
 	// pathTx attributes successfully-written outbound TAP payload to the path it
 	// was sent on (pathKey → *pathTxCounters). Symmetric with pathRx and keyed by
 	// the same path string, so a link keeps its cumulative counters across stream
