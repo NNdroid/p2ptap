@@ -247,20 +247,23 @@ func TestProbePublicationSerializesWithPeerRetirement(t *testing.T) {
 	path := recoveryTestWANMA
 	generation := n.peerTelemetryGeneration(p)
 
-	// Force retirement to wait while a generation-validated publication is
-	// in its critical section, then verify retirement removes that publication.
-	n.peerTelemetryMu.RLock()
+	// Hold the lifecycle write lock to model retirement winning the race.
+	// A completion that starts while this lock is held must observe the new
+	// generation after retirement and be rejected rather than publishing stale
+	// evidence after the cleanup pass.
+	n.peerTelemetryMu.Lock()
 	published := make(chan bool, 1)
 	go func() {
 		published <- n.notePathProbeRxForGeneration(p, path, time.Now(), generation)
 	}()
-	n.peerTelemetryMu.RUnlock()
-	if !<-published {
-		t.Fatal("current-generation probe publication should succeed")
+	n.connGenerations.Store(p, n.connGenCounter.Add(1))
+	n.pathProbeRx.Delete(pathKey{peer: p, path: path})
+	n.peerTelemetryMu.Unlock()
+	if <-published {
+		t.Fatal("probe completion queued behind retirement must be rejected")
 	}
-	n.forgetPeerTelemetry(p)
 	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
-		t.Fatal("retirement must remove probe state published before it")
+		t.Fatal("stale probe completion must not republish retired state")
 	}
 }
 
