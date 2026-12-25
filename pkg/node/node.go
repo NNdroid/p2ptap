@@ -318,6 +318,7 @@ type Node struct {
 	// and connection-generation changes. Probe completion holds RLock through
 	// its telemetry write; retirement/ConnectedF hold Lock while advancing gen.
 	peerTelemetryMu sync.RWMutex
+	peerTelemetryGenerations sync.Map // peer.ID -> uint64; independent of disconnect debounce
 	connGenerations sync.Map // peer.ID -> uint64
 
 	// Guards broadcastLSA so the periodic ticker and the on-connect immediate
