@@ -1643,6 +1643,9 @@ func (n *Node) pingPongProbePeer(pid peer.ID) {
 		n.ppInFlightMu.Unlock()
 	}()
 
+	// Bind this asynchronous probe to the connection generation it started on.
+	probeGeneration := n.peerTelemetryGeneration(pid)
+
 	// Do not skip the measurement merely because application traffic is active.
 	// Data proves liveness, but it says nothing about RTT, jitter, or loss.  The
 	// old early-return left the WebUI permanently unmeasured during a continuous
@@ -1719,7 +1722,7 @@ func (n *Node) pingPongProbePeer(pid peer.ID) {
 		// A successful mux/legacy echo is explicit return-path evidence. Record
 		// it against the exact transport carrying the response, independently
 		// from TAP payload counters and without clearing sibling path breakers.
-		n.notePathProbeRx(pid, echoPath, time.Now())
+		n.notePathProbeRxForGeneration(pid, echoPath, time.Now(), probeGeneration)
 		n.clearRelayControlFailure(pid)
 		// A completed echo proves only the transport carrying this control
 		// stream is alive. Re-admit that exact physical path; never clear
