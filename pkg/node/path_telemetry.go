@@ -233,6 +233,30 @@ func (n *Node) notePathProbeRx(p peer.ID, path string, now time.Time) {
 	}
 }
 
+
+// capturePeerTelemetryGeneration snapshots the peer's telemetry lifetime before
+// an asynchronous control-plane probe starts. The generation remains stable
+// across ordinary additional transport connections; only peer retirement moves it.
+func (n *Node) capturePeerTelemetryGeneration(p peer.ID) uint64 {
+	n.peerTelemetryMu.RLock()
+	defer n.peerTelemetryMu.RUnlock()
+	return n.peerTelemetryGen[p]
+}
+
+// notePathProbeRxForGeneration publishes probe evidence only if the peer has
+// not been retired since the probe began. Keep the read lock through the write:
+// forgetPeerTelemetry takes the write lock before advancing the generation and
+// deleting state, making validation + publication atomic with retirement.
+func (n *Node) notePathProbeRxForGeneration(p peer.ID, path string, now time.Time, generation uint64) bool {
+	n.peerTelemetryMu.RLock()
+	defer n.peerTelemetryMu.RUnlock()
+	if n.peerTelemetryGen[p] != generation {
+		return false
+	}
+	n.notePathProbeRx(p, path, now)
+	return true
+}
+
 // pruneStalePathProbeRx removes only expired control-only state. It never
 // touches pathRx/pathTx payload counters. The map identity check under the
 // entry mutex prevents a concurrent refresher from updating an unpublished
@@ -331,6 +355,20 @@ func (n *Node) forgetPeerTelemetry(p peer.ID) {
 			q.stop()
 		}
 	}
+
+	// Advance the lifetime barrier and remove its telemetry under one exclusive
+	// lock. An echo that started before this point either publishes before the
+	// cleanup (and is deleted below), or observes the new generation afterward
+	// and is rejected. The generation map intentionally mirrors connGenerations'
+	// per-peer lifetime: it is bounded by peers seen by this Node and prevents
+	// delete/recreate ABA while old probes may still be in flight.
+	n.peerTelemetryMu.Lock()
+	if n.peerTelemetryGen == nil {
+		n.peerTelemetryGen = make(map[peer.ID]uint64)
+	}
+	n.peerTelemetryGen[p] = n.peerTelemetrySeq.Add(1)
+	defer n.peerTelemetryMu.Unlock()
+
 	n.pathRx.Range(func(k, _ any) bool {
 		if pk, ok := k.(pathKey); ok && pk.peer == p {
 			n.pathRx.Delete(k)

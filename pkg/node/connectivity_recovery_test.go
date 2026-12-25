@@ -215,6 +215,78 @@ func TestPathProbeStateIsSeparateAndExpiresSafely(t *testing.T) {
 	}
 }
 
+func TestLateEchoCannotRepublishRetiredPeerTelemetry(t *testing.T) {
+	n := &Node{}
+	p := peer.ID("late-echo-retirement")
+	path := recoveryTestWANMA
+	oldTime := time.Now()
+	newTime := oldTime.Add(time.Second)
+
+	oldLifetime, oldGeneration := n.capturePeerTelemetryGeneration(p)
+	// Simulate reconnect/retirement while the old echo is still outstanding.
+	n.forgetPeerTelemetry(p)
+	newLifetime, newGeneration := n.capturePeerTelemetryGeneration(p)
+	defer n.releasePeerTelemetryGeneration(p, oldLifetime)
+	defer n.releasePeerTelemetryGeneration(p, newLifetime)
+
+	if n.notePathProbeRxForGeneration(p, path, oldTime, oldLifetime, oldGeneration) {
+		t.Fatal("late echo from retired lifetime must be rejected")
+	}
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("late retired echo must not recreate probe-only state")
+	}
+	if !n.notePathProbeRxForGeneration(p, path, newTime, newLifetime, newGeneration) {
+		t.Fatal("echo from current lifetime must be accepted")
+	}
+	v, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path})
+	if !ok {
+		t.Fatal("current echo must publish probe state")
+	}
+	state := v.(*pathProbeState)
+	state.mu.Lock()
+	got := state.last
+	state.mu.Unlock()
+	if got != newTime.UnixNano() {
+		t.Fatalf("stale echo changed current probe timestamp: got %d want %d", got, newTime.UnixNano())
+	}
+}
+
+func TestConcurrentLateEchoesCannotCrossPeerRetirement(t *testing.T) {
+	n := &Node{}
+	p := peer.ID("concurrent-late-echo")
+	path := recoveryTestWANMA
+	oldLifetime, oldGeneration := n.capturePeerTelemetryGeneration(p)
+	n.forgetPeerTelemetry(p)
+	newLifetime, newGeneration := n.capturePeerTelemetryGeneration(p)
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 100; j++ {
+				if n.notePathProbeRxForGeneration(p, path, time.Now().Add(time.Duration(i*100+j)*time.Nanosecond), oldLifetime, oldGeneration) {
+					t.Errorf("retired echo unexpectedly published (worker=%d iteration=%d)", i, j)
+					return
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if !n.notePathProbeRxForGeneration(p, path, time.Now(), newLifetime, newGeneration) {
+		t.Fatal("current lifetime must remain writable while stale echoes are rejected")
+	}
+	n.releasePeerTelemetryGeneration(p, oldLifetime)
+	n.releasePeerTelemetryGeneration(p, newLifetime)
+	if n.peerTelemetry != nil && len(n.peerTelemetry) != 0 {
+		t.Fatalf("completed probe lifetimes must be reclaimed, retained=%d", len(n.peerTelemetry))
+	}
+}
+
 func TestPathProbeCleanupPreservesPayloadCounters(t *testing.T) {
 	n := &Node{}
 	p := peer.ID("probe-preserve-payload")
