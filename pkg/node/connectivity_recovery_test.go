@@ -256,7 +256,7 @@ func TestProbePublicationSerializesWithPeerRetirement(t *testing.T) {
 	go func() {
 		published <- n.notePathProbeRxForGeneration(p, path, time.Now(), generation)
 	}()
-	n.connGenerations.Store(p, n.connGenCounter.Add(1))
+	n.peerTelemetryGenerations.Store(p, n.connGenCounter.Add(1))
 	n.pathProbeRx.Delete(pathKey{peer: p, path: path})
 	n.peerTelemetryMu.Unlock()
 	if <-published {
