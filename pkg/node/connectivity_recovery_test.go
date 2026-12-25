@@ -248,6 +248,8 @@ func TestProbePublicationSerializesWithPeerRetirement(t *testing.T) {
 	generation := n.peerTelemetryGeneration(p)
 
 	// Hold the lifecycle write lock to model retirement winning the race.
+	// This makes the assertion independent of whether the completion goroutine
+	// reaches the read-lock acquisition before or just after the unlock.
 	// A completion that starts while this lock is held must observe the new
 	// generation after retirement and be rejected rather than publishing stale
 	// evidence after the cleanup pass.
