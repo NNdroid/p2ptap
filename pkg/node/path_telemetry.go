@@ -221,9 +221,6 @@ func (n *Node) notePathProbeRx(p peer.ID, path string, now time.Time) {
 	}
 }
 
-// notePathProbeRxState updates the per-path evidence but leaves periodic
-// sweeping to its caller. The generation-checked path uses this while holding
-// peerTelemetryMu, then performs the potentially broad sweep after unlocking.
 func (n *Node) notePathProbeRxState(p peer.ID, path string, now time.Time) bool {
 	if path == "" {
 		return false
@@ -251,8 +248,7 @@ func (n *Node) notePathProbeRxState(p peer.ID, path string, now time.Time) bool 
 }
 
 // capturePeerTelemetryGeneration pins the current peer telemetry lifetime for
-// an asynchronous echo. The returned pointer is also an identity token: once
-// the final old probe exits, a future lifetime may safely use a fresh entry.
+// an asynchronous echo. The returned pointer is also an identity token.
 func (n *Node) capturePeerTelemetryGeneration(p peer.ID) (*peerTelemetryLifetime, uint64) {
 	n.peerTelemetryMu.Lock()
 	defer n.peerTelemetryMu.Unlock()
@@ -268,8 +264,8 @@ func (n *Node) capturePeerTelemetryGeneration(p peer.ID) (*peerTelemetryLifetime
 	return state, state.generation
 }
 
-// releasePeerTelemetryGeneration drops the in-flight reference. The map entry
-// is removed when no probe can still publish into this peer lifetime.
+// releasePeerTelemetryGeneration drops the in-flight reference. The entry is
+// reclaimed once no probe can still publish into this peer lifetime.
 func (n *Node) releasePeerTelemetryGeneration(p peer.ID, state *peerTelemetryLifetime) {
 	if state == nil {
 		return
@@ -285,9 +281,8 @@ func (n *Node) releasePeerTelemetryGeneration(p peer.ID, state *peerTelemetryLif
 	}
 }
 
-// notePathProbeRxForGeneration publishes probe evidence only if the exact
-// lifetime captured before network I/O is still current. Hold the mutex through
-// publication so retirement cannot delete state and then lose to a late writer.
+// notePathProbeRxForGeneration atomically validates the captured lifetime and
+// publishes its return-path evidence. The broad periodic sweep runs unlocked.
 func (n *Node) notePathProbeRxForGeneration(p peer.ID, path string, now time.Time, state *peerTelemetryLifetime, generation uint64) bool {
 	n.peerTelemetryMu.Lock()
 	if state == nil || n.peerTelemetry[p] != state || state.generation != generation {
@@ -403,10 +398,8 @@ func (n *Node) forgetPeerTelemetry(p peer.ID) {
 			q.stop()
 		}
 	}
-
-	// Invalidate all probes already in flight. Keep the entry only while those
-	// probes hold references; a subsequent probe uses the incremented generation.
-	// Once the last old probe exits, releasePeerTelemetryGeneration reclaims it.
+	// Invalidate in-flight probes; retain the entry only until their references
+	// drain, then releasePeerTelemetryGeneration reclaims it.
 	n.peerTelemetryMu.Lock()
 	if state := n.peerTelemetry[p]; state != nil {
 		state.generation++
