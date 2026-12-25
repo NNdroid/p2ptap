@@ -202,6 +202,36 @@ func (n *Node) recordPeerRxBytesOnPathAt(p peer.ID, path string, nBytes int, now
 	c.last.Store(now.UnixNano())
 }
 
+// peerTelemetryGeneration snapshots the current connection generation before
+// an asynchronous Echo probe starts. A completion must present this token;
+// otherwise a result from a retired connection could recreate old path state.
+func (n *Node) peerTelemetryGeneration(p peer.ID) uint64 {
+	n.peerTelemetryMu.RLock()
+	defer n.peerTelemetryMu.RUnlock()
+	v, _ := n.peerTelemetryGenerations.Load(p)
+	gen, _ := v.(uint64)
+	return gen
+}
+
+// notePathProbeRxForGeneration publishes probe evidence only while the captured
+// connection generation is still current. Holding RLock through the write makes
+// validation + publication atomic with respect to forgetPeerTelemetry and
+// ConnectedF generation changes.
+func (n *Node) notePathProbeRxForGeneration(p peer.ID, path string, now time.Time, generation uint64) bool {
+	if path == "" {
+		return false
+	}
+	n.peerTelemetryMu.RLock()
+	defer n.peerTelemetryMu.RUnlock()
+	v, _ := n.peerTelemetryGenerations.Load(p)
+	current, _ := v.(uint64)
+	if current != generation {
+		return false
+	}
+	n.notePathProbeRx(p, path, now)
+	return true
+}
+
 // notePathProbeRx records a successful control-plane round trip on exactly one
 // physical path. It updates return-path liveness without inflating TAP RX
 // counters, which must remain payload-only for telemetry and throughput stats.
@@ -321,6 +351,11 @@ func (n *Node) pathTxStats(p peer.ID, path string) (bytes, frames uint64, ok boo
 // for a departed peer. Called from the same sites that purge the peer's streams
 // (Dispatcher.RemovePeer), so a churning peer cannot leak path entries forever.
 func (n *Node) forgetPeerTelemetry(p peer.ID) {
+	// Advance the same generation captured by in-flight probes before deleting
+	// state. Any completion from the previous connection is now permanently stale.
+	n.peerTelemetryMu.Lock()
+	defer n.peerTelemetryMu.Unlock()
+	n.peerTelemetryGenerations.Store(p, n.connGenCounter.Add(1))
 	// Retire the reorder queue BEFORE dropping the reference: a queue that is
 	// simply deleted keeps its buffered frames (and their pooled buffers) alive
 	// and leaves a pending release timer running. stop() also returns those

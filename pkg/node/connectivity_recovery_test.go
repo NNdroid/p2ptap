@@ -215,6 +215,60 @@ func TestPathProbeStateIsSeparateAndExpiresSafely(t *testing.T) {
 	}
 }
 
+func TestLateEchoProbeCannotResurrectRetiredTelemetry(t *testing.T) {
+	n := &Node{}
+	p := peer.ID("late-echo-generation")
+	path := recoveryTestWANMA
+
+	oldGeneration := n.peerTelemetryGeneration(p)
+	n.forgetPeerTelemetry(p)
+	if n.notePathProbeRxForGeneration(p, path, time.Now(), oldGeneration) {
+		t.Fatal("late Echo from retired generation must be rejected")
+	}
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("late Echo must not recreate retired probe state")
+	}
+
+	newGeneration := n.peerTelemetryGeneration(p)
+	if newGeneration == oldGeneration {
+		t.Fatal("retirement must advance the peer telemetry generation")
+	}
+	if !n.notePathProbeRxForGeneration(p, path, time.Now(), newGeneration) {
+		t.Fatal("probe from the current generation must be accepted")
+	}
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); !ok {
+		t.Fatal("current-generation Echo must publish probe state")
+	}
+}
+
+func TestProbePublicationSerializesWithPeerRetirement(t *testing.T) {
+	n := &Node{}
+	p := peer.ID("echo-retirement-serialization")
+	path := recoveryTestWANMA
+	generation := n.peerTelemetryGeneration(p)
+
+	// Hold the lifecycle write lock to model retirement winning the race.
+	// This makes the assertion independent of whether the completion goroutine
+	// reaches the read-lock acquisition before or just after the unlock.
+	// A completion that starts while this lock is held must observe the new
+	// generation after retirement and be rejected rather than publishing stale
+	// evidence after the cleanup pass.
+	n.peerTelemetryMu.Lock()
+	published := make(chan bool, 1)
+	go func() {
+		published <- n.notePathProbeRxForGeneration(p, path, time.Now(), generation)
+	}()
+	n.peerTelemetryGenerations.Store(p, n.connGenCounter.Add(1))
+	n.pathProbeRx.Delete(pathKey{peer: p, path: path})
+	n.peerTelemetryMu.Unlock()
+	if <-published {
+		t.Fatal("probe completion queued behind retirement must be rejected")
+	}
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("stale probe completion must not republish retired state")
+	}
+}
+
 func TestPathProbeCleanupPreservesPayloadCounters(t *testing.T) {
 	n := &Node{}
 	p := peer.ID("probe-preserve-payload")

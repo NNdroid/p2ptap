@@ -314,6 +314,11 @@ type Node struct {
 	// Tracks monotonically increasing connection generation per peer so delayed
 	// DisconnectedF debounce purges never wipe out a fresh reconnection.
 	connGenCounter  atomic.Uint64
+	// peerTelemetryMu linearizes Echo-probe publication against peer retirement
+	// and connection-generation changes. Probe completion holds RLock through
+	// its telemetry write; retirement/ConnectedF hold Lock while advancing gen.
+	peerTelemetryMu sync.RWMutex
+	peerTelemetryGenerations sync.Map // peer.ID -> uint64; independent of disconnect debounce
 	connGenerations sync.Map // peer.ID -> uint64
 
 	// Guards broadcastLSA so the periodic ticker and the on-connect immediate
@@ -2725,8 +2730,11 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 
 			// Stamp a new monotonically increasing connection generation so any
 			// in-flight DisconnectedF debounce goroutine will not purge this peer.
+			node.peerTelemetryMu.Lock()
 			gen := node.connGenCounter.Add(1)
 			node.connGenerations.Store(pID, gen)
+			node.peerTelemetryGenerations.Store(pID, gen)
+			node.peerTelemetryMu.Unlock()
 
 			// Protect P2P socket route: when exit node is active, ensure the
 			// peer's physical IP has a /32 host route via the physical gateway
