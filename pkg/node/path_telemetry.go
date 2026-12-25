@@ -208,7 +208,7 @@ func (n *Node) recordPeerRxBytesOnPathAt(p peer.ID, path string, nBytes int, now
 func (n *Node) peerTelemetryGeneration(p peer.ID) uint64 {
 	n.peerTelemetryMu.RLock()
 	defer n.peerTelemetryMu.RUnlock()
-	v, _ := n.connGenerations.Load(p)
+	v, _ := n.peerTelemetryGenerations.Load(p)
 	gen, _ := v.(uint64)
 	return gen
 }
@@ -223,7 +223,7 @@ func (n *Node) notePathProbeRxForGeneration(p peer.ID, path string, now time.Tim
 	}
 	n.peerTelemetryMu.RLock()
 	defer n.peerTelemetryMu.RUnlock()
-	v, _ := n.connGenerations.Load(p)
+	v, _ := n.peerTelemetryGenerations.Load(p)
 	current, _ := v.(uint64)
 	if current != generation {
 		return false
@@ -355,7 +355,7 @@ func (n *Node) forgetPeerTelemetry(p peer.ID) {
 	// state. Any completion from the previous connection is now permanently stale.
 	n.peerTelemetryMu.Lock()
 	defer n.peerTelemetryMu.Unlock()
-	n.connGenerations.Store(p, n.connGenCounter.Add(1))
+	n.peerTelemetryGenerations.Store(p, n.connGenCounter.Add(1))
 	// Retire the reorder queue BEFORE dropping the reference: a queue that is
 	// simply deleted keeps its buffered frames (and their pooled buffers) alive
 	// and leaves a pending release timer running. stop() also returns those
