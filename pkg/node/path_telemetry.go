@@ -98,6 +98,13 @@ type pathRxCounters struct {
 	last atomic.Int64
 }
 
+// peerTelemetryLifetime tracks in-flight echo probes for one peer. Entries
+// exist only while probes are active, so peer churn cannot grow a permanent map.
+type peerTelemetryLifetime struct {
+	generation uint64
+	inFlight   int
+}
+
 // pathProbeState is control-plane return-path evidence. The mutex makes
 // expiration and refresh linearizable: a refresher that raced with deletion
 // detects that its state pointer is no longer published and retries.
@@ -234,23 +241,48 @@ func (n *Node) notePathProbeRx(p peer.ID, path string, now time.Time) {
 }
 
 
-// capturePeerTelemetryGeneration snapshots the peer's telemetry lifetime before
-// an asynchronous control-plane probe starts. The generation remains stable
-// across ordinary additional transport connections; only peer retirement moves it.
-func (n *Node) capturePeerTelemetryGeneration(p peer.ID) uint64 {
-	n.peerTelemetryMu.RLock()
-	defer n.peerTelemetryMu.RUnlock()
-	return n.peerTelemetryGen[p]
+// capturePeerTelemetryGeneration pins the current peer telemetry lifetime for
+// an asynchronous echo. The returned pointer is also an identity token: once
+// the final old probe exits, a future lifetime may safely use a fresh entry.
+func (n *Node) capturePeerTelemetryGeneration(p peer.ID) (*peerTelemetryLifetime, uint64) {
+	n.peerTelemetryMu.Lock()
+	defer n.peerTelemetryMu.Unlock()
+	if n.peerTelemetry == nil {
+		n.peerTelemetry = make(map[peer.ID]*peerTelemetryLifetime)
+	}
+	state := n.peerTelemetry[p]
+	if state == nil {
+		state = &peerTelemetryLifetime{}
+		n.peerTelemetry[p] = state
+	}
+	state.inFlight++
+	return state, state.generation
 }
 
-// notePathProbeRxForGeneration publishes probe evidence only if the peer has
-// not been retired since the probe began. Keep the read lock through the write:
-// forgetPeerTelemetry takes the write lock before advancing the generation and
-// deleting state, making validation + publication atomic with retirement.
-func (n *Node) notePathProbeRxForGeneration(p peer.ID, path string, now time.Time, generation uint64) bool {
-	n.peerTelemetryMu.RLock()
-	defer n.peerTelemetryMu.RUnlock()
-	if n.peerTelemetryGen[p] != generation {
+// releasePeerTelemetryGeneration drops the in-flight reference. The map entry
+// is removed when no probe can still publish into this peer lifetime.
+func (n *Node) releasePeerTelemetryGeneration(p peer.ID, state *peerTelemetryLifetime) {
+	if state == nil {
+		return
+	}
+	n.peerTelemetryMu.Lock()
+	defer n.peerTelemetryMu.Unlock()
+	if n.peerTelemetry[p] != state {
+		return
+	}
+	state.inFlight--
+	if state.inFlight == 0 {
+		delete(n.peerTelemetry, p)
+	}
+}
+
+// notePathProbeRxForGeneration publishes probe evidence only if the exact
+// lifetime captured before network I/O is still current. Hold the mutex through
+// publication so retirement cannot delete state and then lose to a late writer.
+func (n *Node) notePathProbeRxForGeneration(p peer.ID, path string, now time.Time, state *peerTelemetryLifetime, generation uint64) bool {
+	n.peerTelemetryMu.Lock()
+	defer n.peerTelemetryMu.Unlock()
+	if state == nil || n.peerTelemetry[p] != state || state.generation != generation {
 		return false
 	}
 	n.notePathProbeRx(p, path, now)
@@ -356,17 +388,16 @@ func (n *Node) forgetPeerTelemetry(p peer.ID) {
 		}
 	}
 
-	// Advance the lifetime barrier and remove its telemetry under one exclusive
-	// lock. An echo that started before this point either publishes before the
-	// cleanup (and is deleted below), or observes the new generation afterward
-	// and is rejected. The generation map intentionally mirrors connGenerations'
-	// per-peer lifetime: it is bounded by peers seen by this Node and prevents
-	// delete/recreate ABA while old probes may still be in flight.
+	// Invalidate all probes already in flight. Keep the entry only while those
+	// probes hold references; a subsequent probe uses the incremented generation.
+	// Once the last old probe exits, releasePeerTelemetryGeneration reclaims it.
 	n.peerTelemetryMu.Lock()
-	if n.peerTelemetryGen == nil {
-		n.peerTelemetryGen = make(map[peer.ID]uint64)
+	if state := n.peerTelemetry[p]; state != nil {
+		state.generation++
+		if state.inFlight == 0 {
+			delete(n.peerTelemetry, p)
+		}
 	}
-	n.peerTelemetryGen[p] = n.peerTelemetrySeq.Add(1)
 	defer n.peerTelemetryMu.Unlock()
 
 	n.pathRx.Range(func(k, _ any) bool {
