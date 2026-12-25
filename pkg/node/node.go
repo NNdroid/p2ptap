@@ -2733,6 +2733,7 @@ func NewNodeWithTAP(cfg *config.Config, overrideTAP tap.TAPDevice, collector obs
 			node.peerTelemetryMu.Lock()
 			gen := node.connGenCounter.Add(1)
 			node.connGenerations.Store(pID, gen)
+			node.peerTelemetryGenerations.Store(pID, gen)
 			node.peerTelemetryMu.Unlock()
 
 			// Protect P2P socket route: when exit node is active, ensure the
