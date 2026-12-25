@@ -683,12 +683,6 @@ type Node struct {
 	// payload counters. Its entries are independently aged and safely reclaimed.
 	pathProbeRx    sync.Map // pathKey -> *pathProbeState
 	pathProbeSweep atomic.Uint64
-	// peerTelemetryMu serializes probe completion against peer telemetry retirement.
-	// A probe captures the generation before network I/O; retirement advances it
-	// before deleting state, so an old in-flight echo cannot republish stale data.
-	peerTelemetryMu sync.Mutex
-	peerTelemetry   map[peer.ID]*peerTelemetryLifetime
-
 	// pathTx attributes successfully-written outbound TAP payload to the path it
 	// was sent on (pathKey → *pathTxCounters). Symmetric with pathRx and keyed by
 	// the same path string, so a link keeps its cumulative counters across stream

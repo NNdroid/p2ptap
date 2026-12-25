@@ -1650,12 +1650,6 @@ func (n *Node) pingPongProbePeer(pid peer.ID) {
 	// four-byte probe once per interval on a persistent stream; failures still
 	// consult recent data below before deciding whether to reconnect.
 
-	// Capture before any network I/O. If this peer is retired/reconnected while
-	// the echo is outstanding, its eventual success must not republish old path
-	// liveness into the new peer lifetime.
-	probeLifetime, probeGeneration := n.capturePeerTelemetryGeneration(pid)
-	defer n.releasePeerTelemetryGeneration(pid, probeLifetime)
-
 	pingPayload := []byte{0x50, 0x49, 0x4E, 0x47} // "PING"
 	replyBuf := make([]byte, 16)
 	var measuredRTT time.Duration
@@ -1725,7 +1719,7 @@ func (n *Node) pingPongProbePeer(pid peer.ID) {
 		// A successful mux/legacy echo is explicit return-path evidence. Record
 		// it against the exact transport carrying the response, independently
 		// from TAP payload counters and without clearing sibling path breakers.
-		n.notePathProbeRxForGeneration(pid, echoPath, time.Now(), probeLifetime, probeGeneration)
+		n.notePathProbeRx(pid, echoPath, time.Now())
 		n.clearRelayControlFailure(pid)
 		// A completed echo proves only the transport carrying this control
 		// stream is alive. Re-admit that exact physical path; never clear

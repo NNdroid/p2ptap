@@ -213,8 +213,20 @@ func (n *Node) recordPeerRxBytesOnPathAt(p peer.ID, path string, nBytes int, now
 // physical path. It updates return-path liveness without inflating TAP RX
 // counters, which must remain payload-only for telemetry and throughput stats.
 func (n *Node) notePathProbeRx(p peer.ID, path string, now time.Time) {
-	if path == "" {
+	if !n.notePathProbeRxState(p, path, now) {
 		return
+	}
+	if n.pathProbeSweep.Add(1)%pathProbeSweepEvery == 0 {
+		n.pruneStalePathProbeRx(now)
+	}
+}
+
+// notePathProbeRxState updates the per-path evidence but leaves periodic
+// sweeping to its caller. The generation-checked path uses this while holding
+// peerTelemetryMu, then performs the potentially broad sweep after unlocking.
+func (n *Node) notePathProbeRxState(p peer.ID, path string, now time.Time) bool {
+	if path == "" {
+		return false
 	}
 	k := pathKey{peer: p, path: path}
 	for {
@@ -235,11 +247,8 @@ func (n *Node) notePathProbeRx(p peer.ID, path string, now time.Time) {
 		state.mu.Unlock()
 		break
 	}
-	if n.pathProbeSweep.Add(1)%pathProbeSweepEvery == 0 {
-		n.pruneStalePathProbeRx(now)
-	}
+	return true
 }
-
 
 // capturePeerTelemetryGeneration pins the current peer telemetry lifetime for
 // an asynchronous echo. The returned pointer is also an identity token: once
@@ -281,11 +290,18 @@ func (n *Node) releasePeerTelemetryGeneration(p peer.ID, state *peerTelemetryLif
 // publication so retirement cannot delete state and then lose to a late writer.
 func (n *Node) notePathProbeRxForGeneration(p peer.ID, path string, now time.Time, state *peerTelemetryLifetime, generation uint64) bool {
 	n.peerTelemetryMu.Lock()
-	defer n.peerTelemetryMu.Unlock()
 	if state == nil || n.peerTelemetry[p] != state || state.generation != generation {
+		n.peerTelemetryMu.Unlock()
 		return false
 	}
-	n.notePathProbeRx(p, path, now)
+	updated := n.notePathProbeRxState(p, path, now)
+	n.peerTelemetryMu.Unlock()
+	if !updated {
+		return false
+	}
+	if n.pathProbeSweep.Add(1)%pathProbeSweepEvery == 0 {
+		n.pruneStalePathProbeRx(now)
+	}
 	return true
 }
 
