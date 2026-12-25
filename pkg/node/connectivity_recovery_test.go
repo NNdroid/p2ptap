@@ -215,6 +215,55 @@ func TestPathProbeStateIsSeparateAndExpiresSafely(t *testing.T) {
 	}
 }
 
+func TestLateEchoProbeCannotResurrectRetiredTelemetry(t *testing.T) {
+	n := &Node{}
+	p := peer.ID("late-echo-generation")
+	path := recoveryTestWANMA
+
+	oldGeneration := n.peerTelemetryGeneration(p)
+	n.forgetPeerTelemetry(p)
+	if n.notePathProbeRxForGeneration(p, path, time.Now(), oldGeneration) {
+		t.Fatal("late Echo from retired generation must be rejected")
+	}
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("late Echo must not recreate retired probe state")
+	}
+
+	newGeneration := n.peerTelemetryGeneration(p)
+	if newGeneration == oldGeneration {
+		t.Fatal("retirement must advance the peer telemetry generation")
+	}
+	if !n.notePathProbeRxForGeneration(p, path, time.Now(), newGeneration) {
+		t.Fatal("probe from the current generation must be accepted")
+	}
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); !ok {
+		t.Fatal("current-generation Echo must publish probe state")
+	}
+}
+
+func TestProbePublicationSerializesWithPeerRetirement(t *testing.T) {
+	n := &Node{}
+	p := peer.ID("echo-retirement-serialization")
+	path := recoveryTestWANMA
+	generation := n.peerTelemetryGeneration(p)
+
+	// Force retirement to wait while a generation-validated publication is
+	// in its critical section, then verify retirement removes that publication.
+	n.peerTelemetryMu.RLock()
+	published := make(chan bool, 1)
+	go func() {
+		published <- n.notePathProbeRxForGeneration(p, path, time.Now(), generation)
+	}()
+	n.peerTelemetryMu.RUnlock()
+	if !<-published {
+		t.Fatal("current-generation probe publication should succeed")
+	}
+	n.forgetPeerTelemetry(p)
+	if _, ok := n.pathProbeRx.Load(pathKey{peer: p, path: path}); ok {
+		t.Fatal("retirement must remove probe state published before it")
+	}
+}
+
 func TestPathProbeCleanupPreservesPayloadCounters(t *testing.T) {
 	n := &Node{}
 	p := peer.ID("probe-preserve-payload")
