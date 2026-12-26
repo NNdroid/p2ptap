@@ -41,10 +41,10 @@ Browser regression checks use local API fixtures: install the development depend
 ## Build Versions and Releases
 
 Build scripts generate `v1.0.YYYYMMDD.COUNT-HASH7`, for example
-`v1.0.20261003.60-abc1234`. The date is UTC, `COUNT` is the number of commits
-reachable from the source commit (`git rev-list --count`), and `HASH7` is exactly
-the first seven characters of its full Git hash. Automatic versioning requires
-full Git history; use `git fetch --unshallow` for a shallow checkout.
+`v1.0.20261003.60-abc1234`. The date is the source commit's UTC date, `COUNT`
+is the number of commits reachable from the source commit (`git rev-list --count`),
+and `HASH7` is exactly the first seven characters of its full Git hash. Automatic
+versioning requires full Git history; use `git fetch --unshallow` for a shallow checkout.
 
 In Actions → **Build & Release** → **Run workflow**:
 

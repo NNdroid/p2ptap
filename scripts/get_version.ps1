@@ -19,4 +19,7 @@ $commit = & git -C $repoDir rev-parse --verify "${SourceRef}^{commit}"
 if ($LASTEXITCODE -ne 0) { throw "Cannot resolve source commit: $SourceRef" }
 $count = & git -C $repoDir rev-list --count $commit
 if ($LASTEXITCODE -ne 0 -or $count -cnotmatch '\A[1-9][0-9]*\z') { throw 'Cannot count source history' }
-'v1.0.{0}.{1}-{2}' -f [DateTime]::UtcNow.ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture), $count, $commit.Substring(0, 7)
+$commitTs = & git -C $repoDir show -s --format=%ct $commit
+if ($LASTEXITCODE -ne 0 -or $commitTs -cnotmatch '\A[0-9]+\z') { throw "Cannot resolve commit date: $commit" }
+$commitDate = [DateTimeOffset]::FromUnixTimeSeconds([long]$commitTs).UtcDateTime.ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
+'v1.0.{0}.{1}-{2}' -f $commitDate, $count, $commit.Substring(0, 7)

@@ -19,4 +19,6 @@ fi
 COMMIT="$(git -C "$REPO_DIR" rev-parse --verify "${SOURCE_REF}^{commit}")"
 COUNT="$(git -C "$REPO_DIR" rev-list --count "$COMMIT")"
 [[ "$COUNT" =~ ^[1-9][0-9]*$ ]] || exit 1
-printf 'v1.0.%s.%s-%s\n' "$(date -u +%Y%m%d)" "$COUNT" "${COMMIT:0:7}"
+COMMIT_DATE="$(TZ=UTC0 git -C "$REPO_DIR" show -s --format=%cd --date=format-local:%Y%m%d "$COMMIT")"
+[[ "$COMMIT_DATE" =~ ^[0-9]{8}$ ]] || exit 1
+printf 'v1.0.%s.%s-%s\n' "$COMMIT_DATE" "$COUNT" "${COMMIT:0:7}"

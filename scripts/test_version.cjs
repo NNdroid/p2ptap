@@ -60,20 +60,22 @@ try {
   git('config', 'user.email', 'version-test@example.invalid');
   git('config', 'commit.gpgsign', 'false');
   git('config', 'tag.gpgsign', 'false');
-  git('commit', '--allow-empty', '-qm', 'first');
+  const fixedEnv = { ...process.env, GIT_COMMITTER_DATE: '2025-11-30T22:15:00-0500', GIT_AUTHOR_DATE: '2025-11-30T22:15:00-0500' };
+  cp.execFileSync('git', ['-C', repo, 'commit', '--allow-empty', '-qm', 'first'], { env: fixedEnv });
   const first = git('rev-parse', 'HEAD');
   git('tag', 'v9.9.9');
-  git('commit', '--allow-empty', '-qm', 'second');
+  const secondEnv = { ...process.env, GIT_COMMITTER_DATE: '2025-12-15T10:20:30+0000', GIT_AUTHOR_DATE: '2025-12-15T10:20:30+0000' };
+  cp.execFileSync('git', ['-C', repo, 'commit', '--allow-empty', '-qm', 'second'], { env: secondEnv });
   const second = git('rev-parse', 'HEAD');
   git('tag', '-a', 'v9.9.8', '-m', 'same commit annotated tag');
   installHelpers(repo);
-  const date = new Date().toISOString().slice(0, 10).replaceAll('-', '');
-  const auto = `v1.0.${date}.2-${second.slice(0, 7)}`;
+  const auto = `v1.0.20251215.2-${second.slice(0, 7)}`;
   checkVersions('', auto);
   const culture = cp.spawnSync(pwsh, ['-NoProfile', '-Command', "[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('th-TH'); & $env:VERSION_TEST_HELPER"], { encoding: 'utf8', env: { ...cleanEnv, VERSION_TEST_HELPER: path.join(repo, 'scripts/get_version.ps1') } });
   assert.equal(culture.status, 0, culture.stderr);
   assert.equal(culture.stdout.trim(), auto);
-  checkVersions('', `v1.0.${date}.1-${first.slice(0, 7)}`, first);
+  // 2025-11-30T22:15:00-0500 converts to 2025-12-01 in UTC even under TZ=Pacific/Honolulu.
+  checkVersions('', `v1.0.20251201.1-${first.slice(0, 7)}`, first);
   checkVersions('1.2.3', 'v1.2.3');
   checkVersions('v1.0.20261003.60-abc1234', 'v1.0.20261003.60-abc1234');
   checkVersions('', 'v2.3.4', 'HEAD', { P2PTAP_VERSION: 'v2.3.4' });
