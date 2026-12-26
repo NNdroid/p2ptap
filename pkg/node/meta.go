@@ -149,7 +149,12 @@ func (n *Node) handleMetaStream(s network.Stream) {
 			AdvertisedSubnets: src.AdvertisedSubnets,
 		}
 		if respBytes, err := json.Marshal(respPayload); err == nil {
-			if werr := WriteFrame(s, respBytes); werr == nil && n.protoTracker != nil {
+			werr := WriteFrame(s, respBytes)
+			if werr != nil {
+				log.Debug("Meta stream write error to %s: %v", remotePeer.ShortString(), werr)
+				return
+			}
+			if n.protoTracker != nil {
 				n.protoTracker.PeekMap.RecordTx(1, uint64(len(respBytes)))
 				n.protoTracker.PeekMap.RecordSyncEvent()
 			}
@@ -164,8 +169,12 @@ func (n *Node) metaSyncLoop() {
 	timer := newJitterTimer(period)
 	defer timer.Stop()
 
-	// Initial sync immediately after startup
-	time.Sleep(2 * time.Second)
+	// Initial sync immediately after startup, aborting promptly on shutdown.
+	select {
+	case <-n.ctx.Done():
+		return
+	case <-time.After(2 * time.Second):
+	}
 	n.broadcastMetadata()
 
 	for {
@@ -247,10 +256,11 @@ func (n *Node) syncMetadataToPeer(targetPeer peer.ID) {
 			binary.BigEndian.PutUint32(frame[:4], uint32(len(data)))
 			copy(frame[4:], data)
 			resp, err := n.muxEngine.SendRecv(targetPeer, mux.TagMeta, frame, 5*time.Second)
-			if err == nil && len(resp) >= 4 {
-				rn := binary.BigEndian.Uint32(resp[:4])
-				if rn > 0 && rn < uint32(len(resp)) {
-					n.handleMetaResponse(targetPeer, resp[4:4+rn])
+			if err == nil {
+				if body, ok := extractMetaResponsePayload(resp); ok {
+					n.handleMetaResponse(targetPeer, body)
+				} else if len(resp) > 0 {
+					log.Debug("Meta mux response from %s invalid (len=%d)", targetPeer.ShortString(), len(resp))
 				}
 				return
 			}
@@ -258,21 +268,17 @@ func (n *Node) syncMetadataToPeer(targetPeer peer.ID) {
 	fallback:
 		// Legacy fallback: reuse a persistent per-peer meta stream.
 		ok := n.metaPool.WithStream(targetPeer, func(s network.Stream) error {
-			_ = s.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			payload := n.buildLocalMetaPayload()
 			data, err := json.Marshal(payload)
 			if err != nil {
 				return err
 			}
-			// Length-prefixed frame (B); do NOT CloseWrite — the persistent stream
-			// is reused, and the receiver answers on the same stream.
-			if err := WriteFrame(s, data); err != nil {
+			respBuf := make([]byte, 8192)
+			rn, err := exchangeLegacyMetaStream(s, data, respBuf, 5*time.Second)
+			if err != nil {
 				return err
 			}
-			// Read the peer's response frame on the same stream.
-			respBuf := make([]byte, 8192)
-			rn, err := ReadFrame(s, respBuf)
-			if err == nil && rn > 0 {
+			if rn > 0 {
 				n.handleMetaResponse(targetPeer, respBuf[:rn])
 			}
 			return nil
@@ -302,6 +308,38 @@ func (n *Node) syncMetadataToPeer(targetPeer peer.ID) {
 		}
 		return
 	}
+}
+
+// extractMetaResponsePayload validates the 4-byte length header inside a
+// TagMeta mux response without overflowing or slicing past len(resp).
+func extractMetaResponsePayload(resp []byte) ([]byte, bool) {
+	if len(resp) < 4 {
+		return nil, false
+	}
+	rn := binary.BigEndian.Uint32(resp[:4])
+	if rn == 0 || rn > uint32(len(resp)-4) {
+		return nil, false
+	}
+	return resp[4 : 4+rn], true
+}
+
+// exchangeLegacyMetaStream writes one metadata request and reads its response
+// under bounded deadlines. Returning read errors allows lsaStreamPool.WithStream
+// to evict dead or half-closed persistent streams instead of caching them.
+func exchangeLegacyMetaStream(s network.Stream, data, respBuf []byte, timeout time.Duration) (int, error) {
+	_ = s.SetWriteDeadline(time.Now().Add(timeout))
+	// Length-prefixed frame (B); do NOT CloseWrite — the persistent stream
+	// is reused, and the receiver answers on the same stream.
+	if err := WriteFrame(s, data); err != nil {
+		return 0, err
+	}
+	_ = s.SetReadDeadline(time.Now().Add(timeout))
+	defer func() { _ = s.SetReadDeadline(time.Time{}) }()
+	rn, err := ReadFrame(s, respBuf)
+	if err != nil {
+		return 0, err
+	}
+	return rn, nil
 }
 
 // buildLocalMetaPayload constructs the current node's metadata for exchange.

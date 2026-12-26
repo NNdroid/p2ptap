@@ -1,11 +1,24 @@
 package node
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
+	"p2ptap/pkg/mux"
 	"p2ptap/pkg/tap"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 )
 
 // TestGatewayIPSelection tests that processSubnetRoutes picks the correct
@@ -259,4 +272,170 @@ func BenchmarkGatewaySelection(b *testing.B) {
 			}
 		}
 	}
+}
+
+func TestExtractMetaResponsePayloadRejectsOutOfBounds(t *testing.T) {
+	makeResp := func(claimed uint32, body []byte) []byte {
+		out := make([]byte, 4+len(body))
+		binary.BigEndian.PutUint32(out[:4], claimed)
+		copy(out[4:], body)
+		return out
+	}
+
+	if body, ok := extractMetaResponsePayload(nil); ok || body != nil {
+		t.Fatalf("nil response accepted: ok=%v len=%d", ok, len(body))
+	}
+	if body, ok := extractMetaResponsePayload([]byte{1, 2, 3}); ok || body != nil {
+		t.Fatalf("short 3-byte response accepted: ok=%v len=%d", ok, len(body))
+	}
+	if body, ok := extractMetaResponsePayload(makeResp(0, []byte("abcd"))); ok || body != nil {
+		t.Fatalf("zero-length payload accepted: ok=%v len=%d", ok, len(body))
+	}
+
+	// Previously panicked on resp[4:4+rn] whenever len(resp)-3 <= rn < len(resp).
+	for _, badLen := range []uint32{5, 6, 7, 8, math.MaxUint32} {
+		if body, ok := extractMetaResponsePayload(makeResp(badLen, []byte("abcd"))); ok || body != nil {
+			t.Fatalf("out-of-bounds length %d accepted for 8-byte resp", badLen)
+		}
+	}
+
+	got, ok := extractMetaResponsePayload(makeResp(4, []byte("abcd")))
+	if !ok || string(got) != "abcd" {
+		t.Fatalf("valid payload rejected: got=%q ok=%v", string(got), ok)
+	}
+}
+
+type metaTestStream struct {
+	network.Stream
+	readBuf        *bytes.Reader
+	readErr        error
+	writeBuf       bytes.Buffer
+	writeDeadlines []time.Time
+	readDeadlines  []time.Time
+	closed         bool
+}
+
+func (s *metaTestStream) Read(p []byte) (int, error) {
+	if len(s.readDeadlines) == 0 || s.readDeadlines[len(s.readDeadlines)-1].IsZero() {
+		return 0, errors.New("Read called without active read deadline")
+	}
+	if s.readErr != nil {
+		return 0, s.readErr
+	}
+	return s.readBuf.Read(p)
+}
+
+func (s *metaTestStream) Write(p []byte) (int, error) {
+	return s.writeBuf.Write(p)
+}
+
+func (s *metaTestStream) SetWriteDeadline(t time.Time) error {
+	s.writeDeadlines = append(s.writeDeadlines, t)
+	return nil
+}
+
+func (s *metaTestStream) SetReadDeadline(t time.Time) error {
+	s.readDeadlines = append(s.readDeadlines, t)
+	return nil
+}
+
+func (s *metaTestStream) Close() error {
+	s.closed = true
+	return nil
+}
+
+func (s *metaTestStream) Reset() error {
+	return s.Close()
+}
+
+func TestExchangeLegacyMetaStreamSetsReadDeadlineAndEvictsBrokenStream(t *testing.T) {
+	var wire bytes.Buffer
+	if err := WriteFrame(&wire, []byte(`{"node_name":"peer-b"}`)); err != nil {
+		t.Fatal(err)
+	}
+	okStream := &metaTestStream{readBuf: bytes.NewReader(wire.Bytes())}
+	respBuf := make([]byte, 256)
+	rn, err := exchangeLegacyMetaStream(okStream, []byte(`{"node_name":"peer-a"}`), respBuf, time.Second)
+	if err != nil {
+		t.Fatalf("exchangeLegacyMetaStream() error = %v", err)
+	}
+	if got := string(respBuf[:rn]); got != `{"node_name":"peer-b"}` {
+		t.Fatalf("response = %q, want peer-b payload", got)
+	}
+	if len(okStream.writeDeadlines) == 0 || okStream.writeDeadlines[0].IsZero() {
+		t.Fatal("write deadline was not set")
+	}
+	if len(okStream.readDeadlines) < 2 || okStream.readDeadlines[0].IsZero() || !okStream.readDeadlines[len(okStream.readDeadlines)-1].IsZero() {
+		t.Fatalf("expected active read deadline followed by clear, got %v", okStream.readDeadlines)
+	}
+
+	pool := newTestStreamPool()
+	target := peer.ID("dead-meta-peer")
+	broken := &metaTestStream{readErr: io.EOF}
+	pool.streams[target] = broken
+	ok := pool.WithStream(target, func(s network.Stream) error {
+		_, err := exchangeLegacyMetaStream(s, []byte(`{}`), make([]byte, 256), time.Second)
+		return err
+	})
+	if ok {
+		t.Fatal("WithStream must return false when ReadFrame fails")
+	}
+	if !broken.closed {
+		t.Fatal("broken meta stream was not closed after read failure")
+	}
+	pool.mu.Lock()
+	_, stillCached := pool.streams[target]
+	pool.mu.Unlock()
+	if stillCached {
+		t.Fatal("broken meta stream remained cached in pool")
+	}
+}
+
+func TestSyncMetadataToPeerSurvivesMalformedMuxResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hA, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hA.Close()
+
+	hB, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hB.Close()
+
+	hB.SetStreamHandler(MuxControlProtocolID, func(s network.Stream) {
+		defer s.Close()
+		tag, dir, reqID, _, err := mux.ReadFrameGrow(s, make([]byte, 4096))
+		if err != nil || dir != mux.DirRequest {
+			return
+		}
+		// Craft an 8-byte TagMeta payload claiming length 5 (previously panicked on resp[4:9]).
+		malformed := make([]byte, 8)
+		binary.BigEndian.PutUint32(malformed[:4], 5)
+		copy(malformed[4:], "{}\n!")
+		_, _ = mux.WriteFrame(s, tag, mux.DirResponse, reqID, malformed)
+	})
+
+	hA.Peerstore().AddAddrs(hB.ID(), hB.Addrs(), peerstore.PermanentAddrTTL)
+	if err := hA.Connect(ctx, peer.AddrInfo{ID: hB.ID(), Addrs: hB.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	n := &Node{
+		ctx:    ctx,
+		cancel: cancel,
+		Host:   hA,
+		Config: createTestNodeConfig("10.0.0.1/24", "", "best_path"),
+	}
+	n.metaPool = newLSAStreamPool(n, "/p2ptap/meta/1.0.0")
+	n.muxEngine = newMuxEngine(n)
+	defer n.muxEngine.InvalidateAll()
+	defer n.metaPool.InvalidateAll()
+
+	// Must return cleanly without panicking on resp[4:4+rn].
+	n.syncMetadataToPeer(hB.ID())
 }
