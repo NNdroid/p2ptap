@@ -1,17 +1,17 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=p2ptap
-PKG_VERSION:=1.0.20261215.356
+PKG_VERSION:=1.0.20261226.367
 # Keep the complete upstream version in the binary; APK metadata is numeric.
-P2PTAP_VERSION:=v1.0.20261215.356-daa2198
-P2PTAP_GIT_COMMIT:=daa2198627427788b25a1f6029ff561bb4beb523
+P2PTAP_VERSION:=v1.0.20261226.367-c8eeb7c
+P2PTAP_GIT_COMMIT:=c8eeb7cb5f4274026dbf1ea453c067d1a0719ea5
 # SDKs without a Git checkout receive this value through the build scripts.
 P2PTAP_PKG_RELEASE?=$(shell git rev-list --count HEAD 2>/dev/null)
-PKG_RELEASE:=356
+PKG_RELEASE:=367
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/NNdroid/p2ptap.git
-PKG_SOURCE_VERSION:=daa2198627427788b25a1f6029ff561bb4beb523
+PKG_SOURCE_VERSION:=c8eeb7cb5f4274026dbf1ea453c067d1a0719ea5
 PKG_MIRROR_HASH:=skip
 
 PKG_MAINTAINER:=p2ptap developers

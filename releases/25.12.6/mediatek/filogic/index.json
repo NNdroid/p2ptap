@@ -2,15 +2,15 @@
   "packages": [
     {
       "name": "luci-app-p2ptap",
-      "version": "1.0.20261215.356-r356",
-      "hashes": "b445e963ac9ed26f44919555f9ac293f901d8613d6d791aaf4a78c6b53c79722",
+      "version": "1.0.20261226.367-r367",
+      "hashes": "f39df498600bd3a4f29021919c505d724f61c2194e766f12485c1a0e543de841",
       "description": "LuCI support for p2ptap Layer-2 P2P TAP VPN",
       "arch": "noarch",
       "origin": "feeds/base/luci-app-p2ptap",
       "maintainer": "OpenWrt LuCI community",
       "url": "https://github.com/openwrt/luci",
       "installed-size": 34016,
-      "file-size": 12937,
+      "file-size": 12936,
       "depends": [
         "libc",
         "luci-compat",
@@ -22,13 +22,13 @@
       ]
     }, {
       "name": "luci-i18n-p2ptap-fr",
-      "version": "1.0.20261215.356-r356",
-      "hashes": "08494ff2924cd08474aa4f53daf49fc1aa8f0332d6c8d26130f29b40fca6658c",
+      "version": "1.0.20261226.367-r367",
+      "hashes": "1073d0aa23702d7562df379e8f6734ee80bc7e669ea2960fb1c3bcb655e4fcc9",
       "description": "Translation for luci-app-p2ptap - Français (French)",
       "arch": "noarch",
       "origin": "feeds/base/luci-app-p2ptap",
       "installed-size": 12327,
-      "file-size": 6686,
+      "file-size": 6688,
       "depends": [
         "libc",
         "luci-app-p2ptap"
@@ -38,13 +38,13 @@
       ]
     }, {
       "name": "luci-i18n-p2ptap-ja",
-      "version": "1.0.20261215.356-r356",
-      "hashes": "3702c8d72889d7a7e59bd4088f2c854620e76a9601c2ef86b44410d4c407854f",
+      "version": "1.0.20261226.367-r367",
+      "hashes": "73092fed8e0f1c02a65028348bc7b5b22be75b6e7c683e3d419e6ef3d2f9e107",
       "description": "Translation for luci-app-p2ptap - 日本語 (Japanese)",
       "arch": "noarch",
       "origin": "feeds/base/luci-app-p2ptap",
       "installed-size": 13261,
-      "file-size": 7056,
+      "file-size": 7057,
       "depends": [
         "libc",
         "luci-app-p2ptap"
@@ -54,13 +54,13 @@
       ]
     }, {
       "name": "luci-i18n-p2ptap-zh-cn",
-      "version": "1.0.20261215.356-r356",
-      "hashes": "a43a9cd421f7845e8bfdee70cefcb25f2cd5e6a157303295fba651ceec99928f",
+      "version": "1.0.20261226.367-r367",
+      "hashes": "d5802bd4f081c81227f4edbe9cd6da9f0d13ebfa89cb4e7d61bfd1ba1337f37e",
       "description": "Translation for luci-app-p2ptap - 简体中文 (Simplified Chinese)",
       "arch": "noarch",
       "origin": "feeds/base/luci-app-p2ptap",
       "installed-size": 1143,
-      "file-size": 1656,
+      "file-size": 1660,
       "depends": [
         "libc",
         "luci-app-p2ptap"
@@ -70,16 +70,16 @@
       ]
     }, {
       "name": "p2ptap",
-      "version": "1.0.20261215.356-r356",
-      "hashes": "fc7f1feac601b481ca1479f6dbcc279387aab0c65d7cb39a63e5913da1aa8ef7",
+      "version": "1.0.20261226.367-r367",
+      "hashes": "f96a24d28fbeab2a97dfe5eb7cc57f5b2ddbbc2223c90f25062c51a76949c7c4",
       "description": "p2ptap is a high-performance Layer-2 P2P TAP Virtual Private Network built on go-libp2p. It supports multi-transport (QUIC, WebRTC, WebTransport, TCP), obfuscation padding, PSK authentication, and NAT traversal with Circuit Relay v2.",
       "arch": "aarch64_cortex-a53",
       "license": "MIT",
       "origin": "feeds/base/p2ptap",
       "maintainer": "p2ptap developers",
       "url": "https://github.com/NNdroid/p2ptap",
-      "installed-size": 33279398,
-      "file-size": 12221147,
+      "installed-size": 33344934,
+      "file-size": 12235630,
       "depends": [
         "ca-certificates",
         "jshn",

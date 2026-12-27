@@ -3,7 +3,7 @@
   "openwrt_version": "25.12.6",
   "target": "ramips",
   "subtarget": "mt7621",
-  "source_commit": "daa2198627427788b25a1f6029ff561bb4beb523",
-  "source_version": "v1.0.20261215.356-daa2198",
+  "source_commit": "c8eeb7cb5f4274026dbf1ea453c067d1a0719ea5",
+  "source_version": "v1.0.20261226.367-c8eeb7c",
   "package_count": 5
 }
